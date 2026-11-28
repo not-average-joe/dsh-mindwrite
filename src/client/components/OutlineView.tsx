@@ -1,4 +1,7 @@
-import { childCountLabel } from '../map-card.ts';
+import { useNodeDrag } from '../hooks/useNodeDrag.ts';
+import { scopeMark, scopeNodeCaption } from '../scope-presentation.ts';
+import { NodeScopeCaption } from './NodeScopeCaption.tsx';
+import { isBranch } from '../../selection-scope.ts';
 import { styleTokens } from '../../style-tokens.ts';
 import React, { useState, useLayoutEffect } from 'react';
 import { naturalParagraphs } from '../../paragraphs.ts';
@@ -9,8 +12,10 @@ import {
   FoldButton,
   BodyNoteFields,
   StateBadges,
+  FoldBadges,
 } from './NodeEditor.tsx';
 import type { WithEditor } from './toolbar.tsx';
+import { FoldLevels } from './FoldLevels.tsx';
 import { Icon } from './Icon.tsx';
 import { useListMotion } from '../hooks/useListMotion.ts';
 import { documentKey } from '../types.ts';
@@ -28,11 +33,22 @@ function OutlineRow({ editor: c, node, depth }: WithEditor & { node: MindNode; d
   const paragraphs = naturalParagraphs(body);
   const compact = c.profile.type === 'regulation';
   const [bodyOpen, setBodyOpen] = useState<boolean>();
-  const selected = c.selection.length === 1 && c.selection[0] === node.id;
-  const expanded = compact ? (bodyOpen ?? (selected && !node.collapsed)) : !node.collapsed;
+  const selected = c.navigation.items.length === 1 && c.selection[0] === node.id;
+  const bodyJump = c.navigation.bodyJump;
+  useLayoutEffect(() => {
+    if (compact && bodyJump?.id === node.id) setBodyOpen(true);
+  }, [bodyJump, compact, node.id]);
+  const paragraphSelected = !!c.targets.byNode.get(node.id)?.some((i) => !!i.paragraph);
+  const owners = c.targets.byNode.get(node.id);
+  const mark = scopeMark(owners, node.id);
+  const caption =
+    mark || node.collapsed
+      ? scopeNodeCaption(c, node).filter((part) => !part.kind.endsWith('paragraph'))
+      : [];
+  const expanded = !node.collapsed && (bodyOpen ?? (!compact || selected || paragraphSelected));
   const showParagraphs = !!paragraphs.length && expanded && c.outlineEditing !== node.id;
   const rowState = c.nodeStatus(node.id, 'heading');
-  const bodyToggle = compact && !!paragraphs.length && c.outlineEditing !== node.id && (
+  const bodyToggle = !!paragraphs.length && c.outlineEditing !== node.id && (
     <button
       className={node.children.length ? 'mw-body-toggle' : 'mw-fold'}
       aria-label={c.t(expanded ? 'collapseBody' : 'expandBody')}
@@ -40,6 +56,12 @@ function OutlineRow({ editor: c, node, depth }: WithEditor & { node: MindNode; d
       aria-expanded={expanded}
       onClick={(e) => {
         e.stopPropagation();
+        if (e.altKey) {
+          if (c.locked || c.busy || c.recovery || c.newHeading) return;
+          void c.perform(() =>
+            c.navigation.fold({ id: node.id, scope: 'subtree', collapsed: expanded }),
+          );
+        } else if (node.collapsed) c.navigation.unfold(node.id, undefined, true);
         setBodyOpen(!expanded);
       }}
     >
@@ -54,24 +76,69 @@ function OutlineRow({ editor: c, node, depth }: WithEditor & { node: MindNode; d
         <div className="mw-paragraphs">
           {paragraphs.map((p) => {
             const label = c.t('paragraphNumber').replace('{n}', String(p.ordinal));
-            const pending = !rowState && c.nodeStatus(node.id, p.ordinal) === 'pending';
+            const partState = !rowState && c.nodeStatus(node.id, p.ordinal);
+            const pending = partState === 'pending';
+            const processing = partState === 'processing';
+            const partMark = scopeMark(owners, node.id, p.ordinal);
+            const reference =
+              partMark === 'reference' &&
+              owners?.some((i) => i.readOnly && i.paragraph === p.ordinal);
+            const pick = (e: React.MouseEvent | React.KeyboardEvent) => {
+              setBodyOpen(true);
+              const modifiers =
+                'button' in e
+                  ? e
+                  : { ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, metaKey: e.metaKey };
+              c.selectItem(
+                { nodeId: node.id, paragraph: p.ordinal },
+                modifiers,
+                e.shiftKey ? c.outlineParagraphOrder() : [],
+              );
+            };
             return (
               <p
                 key={p.ordinal}
                 tabIndex={0}
-                aria-label={[label, pending && c.t('reviewState'), p.text]
+                aria-label={[
+                  label,
+                  partMark === 'reference' && c.t('scopeRead'),
+                  pending && c.t('reviewState'),
+                  p.text,
+                ]
                   .filter(Boolean)
                   .join(' ')}
-                data-state={pending ? 'pending' : undefined}
+                data-state={pending || processing ? partState : undefined}
                 data-node-id={node.id}
-                data-body-ordinal={c.profile.legacy ? undefined : p.ordinal}
+                data-body-ordinal={p.ordinal}
                 data-reading-body="true"
+                data-scope-mark={partMark}
+                onMouseDown={(e) => {
+                  if (e.shiftKey && e.button === 0) e.preventDefault();
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (!e.shiftKey && window.getSelection?.()?.isCollapsed === false) return;
+                  e.currentTarget?.focus?.({ preventScroll: true });
+                  pick(e);
+                }}
+                onKeyDown={(e) => {
+                  if ((e.key !== ' ' && e.key !== 'Enter') || e.nativeEvent.isComposing) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (!e.repeat) pick(e);
+                }}
               >
                 <span className="mw-paragraph-ordinal" aria-hidden="true">
                   {label}
                 </span>
                 <span>{p.text}</span>
-                {pending && <StateBadges editor={c} node={node} part={p.ordinal} />}
+                {partMark === 'anchor' && (
+                  <span className="mw-paragraph-check" aria-hidden="true">
+                    <Icon name="check" />
+                  </span>
+                )}
+                {reference && <small className="mw-paragraph-access">{c.t('scopeRead')}</small>}
+                {(pending || processing) && <StateBadges editor={c} node={node} part={p.ordinal} />}
               </p>
             );
           })}
@@ -87,6 +154,19 @@ function OutlineRow({ editor: c, node, depth }: WithEditor & { node: MindNode; d
     <article
       className="mw-block"
       {...c.nodeProps(node)}
+      data-scope-mark={mark}
+      onDoubleClick={(e) => {
+        if (
+          c.locked ||
+          e.ctrlKey ||
+          e.metaKey ||
+          e.shiftKey ||
+          (e.target as HTMLElement).closest('button,textarea,input')
+        )
+          return;
+        c.setSelection([node.id]);
+        c.setEditing(node.id);
+      }}
       role="treeitem"
       aria-selected={c.selection.includes(node.id)}
       aria-level={depth + 1}
@@ -112,15 +192,16 @@ function OutlineRow({ editor: c, node, depth }: WithEditor & { node: MindNode; d
         )}
         {!node.children.length && bodyToggle}
         <NodeTitle editor={c} node={node} />
-        <StateBadges editor={c} node={node} part="heading" />
         {!showParagraphs && !!body.trim() && (
           <span className="mw-outline-summary" title={body}>
             {firstSentence(body, c.value(node, 'title'))}
           </span>
         )}
-        {!!node.collapsed && node.children.length > 0 && (
-          <small className="mw-paragraph-count">
-            {childCountLabel(node.children, c.numbers, c.language)}
+        <StateBadges editor={c} node={node} part="heading" />
+        <FoldBadges editor={c} node={node} />
+        {caption.length > 0 && (
+          <small className="mw-paragraph-count" title={caption.map((p) => p.text).join(' · ')}>
+            <NodeScopeCaption parts={caption} />
           </small>
         )}
         {!!node.children.length && bodyToggle}
@@ -142,7 +223,7 @@ function OutlineRow({ editor: c, node, depth }: WithEditor & { node: MindNode; d
             child={depth === 0 || (depth === 1 && node.kind !== 'preamble')}
           />
         )}
-        {c.selection.includes(node.id) && (
+        {(mark === 'anchor' || (!mark && c.selection.includes(node.id))) && (
           <span className="mw-selection-check" aria-hidden="true">
             <Icon name="check" />
           </span>
@@ -156,7 +237,14 @@ function OutlineRow({ editor: c, node, depth }: WithEditor & { node: MindNode; d
     return (
       <>
         {row}
-        <div className="mw-chapter-body" {...c.nodeInteraction(node)}>
+        <div
+          className="mw-chapter-body"
+          data-scope-rail={
+            owners?.some((i) => isBranch(i) && !i.readOnly && !i.reviewBatch) || undefined
+          }
+          data-scope-mark={mark === 'anchor' ? 'covered' : mark}
+          {...c.nodeInteraction(node)}
+        >
           {details}
         </div>
       </>
@@ -165,22 +253,6 @@ function OutlineRow({ editor: c, node, depth }: WithEditor & { node: MindNode; d
 }
 function OutlineBranch({ editor: c, node, depth }: WithEditor & { node: MindNode; depth: number }) {
   const closed = !!node.collapsed;
-  const [retain, setRetain] = useState(!closed);
-  useLayoutEffect(() => {
-    if (!node.children.length) return;
-    if (!closed) {
-      setRetain(true);
-      return;
-    }
-    if (!retain) return;
-    if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      setRetain(false);
-      return;
-    }
-    // Also release on interrupted transitions (e.g. switching motion preference).
-    const timer = setTimeout(() => setRetain(false), 200);
-    return () => clearTimeout(timer);
-  }, [closed, retain, node.children.length]);
   const showRow =
     depth ||
     c.value(node, 'body').trim() ||
@@ -197,16 +269,18 @@ function OutlineBranch({ editor: c, node, depth }: WithEditor & { node: MindNode
           role="group"
           aria-hidden={closed}
           data-children-of={node.id}
+          data-scope-rail={
+            c.targets.byNode
+              .get(node.id)
+              ?.some((i) => i.nodeId === node.id && isBranch(i) && !i.readOnly && !i.reviewBatch) ||
+            undefined
+          }
           ref={(el) => {
             if (el) el.inert = closed;
           }}
-          onTransitionEnd={(e) => {
-            if (e.target === e.currentTarget && e.propertyName === 'grid-template-rows' && closed)
-              setRetain(false);
-          }}
         >
           <div className="mw-fold-clip">
-            {(!closed || retain) &&
+            {!closed &&
               node.children.map((child) => (
                 <OutlineBranch key={child.id} editor={c} node={child} depth={depth + 1} />
               ))}
@@ -218,7 +292,8 @@ function OutlineBranch({ editor: c, node, depth }: WithEditor & { node: MindNode
   return depth === 1 ? <div className="mw-chapter-section">{branch}</div> : branch;
 }
 export function OutlineView({ editor: c }: WithEditor) {
-  const motionLayer = useListMotion(c.navigation.outline, c.snapshot?.root);
+  useNodeDrag(c, c.navigation.outline);
+  useListMotion(c.navigation.outline, '.mw-block[data-node-id]');
   const root = c.visible[0]?.node;
   return (
     <>
@@ -230,14 +305,14 @@ export function OutlineView({ editor: c }: WithEditor) {
         aria-multiselectable="true"
       >
         {root && <OutlineBranch key={documentKey(c.snapshot)} editor={c} node={root} depth={0} />}
-        <div className="mw-motion-layer" ref={motionLayer} aria-hidden="true" />
       </div>
       <div className="mw-new-chapter-band">
+        <FoldLevels editor={c} />
         <button
           type="button"
           className="mw-new-chapter"
           disabled={c.locked || c.busy || !!c.recovery}
-          onClick={() => void c.perform(() => c.add(true, c.snapshot?.root, true))}
+          onClick={() => void c.perform(() => c.add(true, c.snapshot?.root, 'plus'))}
         >
           <Icon name="plus" /> {c.t('newChapter')}
         </button>

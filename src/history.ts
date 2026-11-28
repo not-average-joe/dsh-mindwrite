@@ -5,6 +5,22 @@ export interface TreePatch {
   rootId: string;
   changes: { id: string; before: NodeRecord | null; after: NodeRecord | null }[];
 }
+export const foldLabel = '折叠 / Fold';
+/** History is supplied by the manuscript. Check the actual delta before preserving a quote. */
+export function foldHistory(entry?: History) {
+  return (
+    entry?.label === foldLabel &&
+    !!entry.patch?.changes.length &&
+    entry.patch.changes.every(
+      ({ before, after }) =>
+        before &&
+        after &&
+        before.collapsed !== after.collapsed &&
+        JSON.stringify({ ...before, collapsed: after.collapsed }) === JSON.stringify(after),
+    )
+  );
+}
+
 export const HISTORY_BYTES = 600_000;
 export const HISTORY_BATCHES = 40;
 

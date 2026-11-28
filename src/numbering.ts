@@ -1,4 +1,4 @@
-import type { TitleNumbering } from './document-profile.ts';
+import type { Numbering, TitleNumbering } from './document-profile.ts';
 import type { MindNode } from './model.ts';
 import type { SourceNumber } from './metadata.ts';
 
@@ -333,6 +333,19 @@ export function editedTitle(value: string, heading?: NumberedTitle) {
     : heading.sourcePrefix + value;
 }
 
+/** The visible prefix for this position, including its normal title separator. */
+export function positionNumber(scheme: Numbering, path: number[], article: number, arabic = false) {
+  const depth = path.length,
+    ordinal = path.at(-1) ?? 0;
+  if (!depth || scheme === 'none') return '';
+  if (scheme === 'official')
+    return (
+      numberLabel({ unit: officialUnit(depth), number: depth === 2 ? article : ordinal }, arabic) +
+      (depth <= 2 ? '　' : '')
+    );
+  return scheme === 'heading' ? headingPrefix(depth, ordinal) : path.join('.') + ' ';
+}
+
 export function numberedTitles(root: MindNode, numbering: TitleNumbering, arabic = false) {
   const scheme = typeof numbering === 'string' ? numbering : numbering.scheme;
   const matchPosition = typeof numbering === 'string' || numbering.matchPosition;
@@ -340,20 +353,13 @@ export function numberedTitles(root: MindNode, numbering: TitleNumbering, arabic
   const result = new Map<string, NumberedTitle>();
   for (const [node, position] of titlePositions(root)) {
     const { path, article } = position;
-    const depth = path.length,
-      ordinal = path.at(-1) ?? 0;
+    const depth = path.length;
     const indexed = prefixes && Object.hasOwn(prefixes, node.id) ? prefixes[node.id] : undefined;
     let prefix = '',
       sourcePrefix = '';
     if (depth && node.kind !== 'preamble' && scheme !== 'none') {
       const decimal = path.join('.');
-      if (scheme === 'official')
-        prefix =
-          numberLabel(
-            { unit: officialUnit(depth), number: depth === 2 ? article : ordinal },
-            arabic,
-          ) + (depth <= 2 ? '　' : '');
-      else prefix = scheme === 'heading' ? headingPrefix(depth, ordinal) : decimal + ' ';
+      prefix = positionNumber(scheme, path, article, arabic);
       if (indexed !== undefined) {
         if (matchesImportPrefix(node.title, indexed)) {
           sourcePrefix = indexed;

@@ -32,6 +32,6 @@ body:
     id: proposal
     attributes:
       label: 期望的结果 / Desired outcome
-      description: 请说明希望怎样选择章节、核对引文、处理编号或切换界面风格。 / Describe how you would like to select sections, check citations, handle numbering or switch interface styles.
+      description: 请指出想改进的操作，例如选择改写范围、向对话草稿添加要求，或在原文逐条审阅。 / Describe the change you would like when choosing a rewrite scope, adding instructions to a chat draft, or reviewing edits in place.
     validations:
       required: true

@@ -1,5 +1,6 @@
 import { revisionBase } from '../continuation.ts';
-import type { RevisionPin } from '../suggestions.ts';
+import { zh } from '../locales.ts';
+import { reviewProgressText, type ReviewProgress, type RevisionPin } from '../suggestions.ts';
 import { randomBytes } from 'node:crypto';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
@@ -54,6 +55,7 @@ export function taskContext(
     ...(writingGuidance && { writingGuidance }),
     path: scope.documentPath,
     ids: scope.ids,
+    ...(scope.references?.length && { references: scope.references }),
     ...(scope.paragraphs?.length ? { paragraphs: scope.paragraphs } : {}),
     selected: flatten(root)
       .filter((row) => scope.ids.includes(row.node.id))
@@ -153,9 +155,16 @@ export function createScopeLock(ctx: Context, files: Files) {
       clearTimeout(policy?.closingTimer);
       try {
         const revised = store.isRevision(sessionId);
-        const count = await store.finishScope(sessionId);
-        if (count && receiptTurn !== undefined && session) {
-          const summary = revised ? `已更新 ${count} 条待审建议` : `已给出 ${count} 条改写建议`;
+        let progress: ReviewProgress | undefined;
+        await store.finishScope(sessionId, (result) => {
+          progress = result;
+        });
+        if (progress && receiptTurn !== undefined && session) {
+          const count = progress.suggested;
+          const summary =
+            revised && count
+              ? `已更新 ${count} 条待审建议`
+              : reviewProgressText(zh.reviewProgress, progress);
           session.append(
             'user/message',
             createUserMessage({
@@ -334,6 +343,7 @@ export function createScopeLock(ctx: Context, files: Files) {
     instruction: string;
     expansion?: Expansion;
     paragraphs?: Scope['paragraphs'];
+    references?: Scope['references'];
     pins?: RevisionPin[];
     explicitReview?: boolean;
   };
@@ -356,6 +366,7 @@ export function createScopeLock(ctx: Context, files: Files) {
       mode: task.mode,
       instruction: task.instruction,
       paragraphs: task.paragraphs,
+      references: task.references,
       expansion: task.expansion ?? 'one',
       batch: crypto.randomUUID(),
     };
@@ -366,7 +377,7 @@ export function createScopeLock(ctx: Context, files: Files) {
       if (s.token !== task.token || s.revision !== task.revision) {
         throw new MindError('CONFLICT', '文档已改变，请重试');
       }
-      if (task.pins && (await files.keyOf(sessionId)).key !== key)
+      if ((await files.keyOf(sessionId)).key !== key)
         throw new MindError('CONFLICT', '当前文稿已切换，请重新点选。');
       signal?.throwIfAborted();
       store.lock(scope, s);

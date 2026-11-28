@@ -1,12 +1,12 @@
 import { styleTokens } from '../../style-tokens.ts';
 import React, { useLayoutEffect, useRef, useState } from 'react';
-import { writingActions } from '../instruction.ts';
+import { siblingBlock } from '../navigation.ts';
 import type { CopyKey } from '../../locales.ts';
 import { composing } from '../keyboard.ts';
 import { copyNodeText } from '../node-clipboard.ts';
 import type { EditorView } from '../hooks/useNavigation.ts';
 import { Icon, type IconName } from './Icon.tsx';
-import { InstructionForm, type WithEditor } from './toolbar.tsx';
+import { type WithEditor } from './toolbar.tsx';
 
 export type MenuTarget = {
   paragraph?: number;
@@ -21,7 +21,7 @@ export type MenuTarget = {
   selectionKey: string;
   view: EditorView;
 };
-type Submenu = 'ai' | 'move' | 'instruction';
+type Submenu = 'ai' | 'move';
 type Item = {
   label: string;
   action?: () => void | Promise<void>;
@@ -30,6 +30,7 @@ type Item = {
   icon?: IconName;
   disabled?: boolean;
   danger?: boolean;
+  single?: boolean;
 };
 
 export function NodeMenu({
@@ -37,7 +38,9 @@ export function NodeMenu({
   target,
   close,
   addQuote,
+  openWriting,
 }: WithEditor & {
+  openWriting: () => void;
   target: MenuTarget;
   close: () => void;
   addQuote: (id: string, kind?: 'quote' | 'reference', paragraph?: number) => Promise<void>;
@@ -159,12 +162,36 @@ export function NodeMenu({
   if (!row) return null;
   const { node, parent } = row,
     id = node.id;
-  const scope = c.nodeTargets(id);
+  // Cards also advertise their body excerpt as a reading anchor. Only a paragraph narrows the menu.
+  const body =
+    target.paragraph !== undefined ||
+    (target.element.tagName === 'P' && target.element.dataset.readingBody === 'true');
+  const explicit =
+    !body && c.navigation.items.some((i) => i.nodeId === id && !i.paragraph && !i.reviewBatch);
+  const bulk = explicit && c.targets.cards.length > 1;
+  const covered = !explicit && c.targets.byNode.get(id)?.some((i) => i.nodeId !== id);
+  const scope = explicit ? c.targets : c.nodeTargets(id);
+  const mixed = !target.paragraph && c.hasScopedItems && c.selection.includes(id);
+  const rootSelected = scope.ids.includes(c.snapshot!.root.id);
+  const structureOff = off || mixed || rootSelected;
+  const block = siblingBlock(c.rows, scope.ids);
+  const selected = new Set(scope.ids);
+  const hasSubtrees = bulk
+    ? c.rows.some((r) => selected.has(r.node.id) && (r.node.children.length || r.node.body.trim()))
+    : node.children.length > 0;
+  const foldSubtrees = (collapsed: boolean) =>
+    c.navigation.fold(
+      bulk ? { ids: scope.ids, scope: 'subtree', collapsed } : { id, scope: 'subtree', collapsed },
+    );
   const item = (
     key: CopyKey,
     action: Item['action'],
     options: Omit<Item, 'label' | 'action'> = {},
   ): Item => ({ label: c.t(key), action, ...options });
+  const single: typeof item = (key, action, options) => ({
+    ...item(key, action, options),
+    single: true,
+  });
   const locate = (view: EditorView) => {
     c.navigation.markReading(id);
     c.setView(view);
@@ -190,26 +217,24 @@ export function NodeMenu({
   ] as const;
   const groups: Item[][] = [
     [
-      item('reviseQuote', () => addQuote(id, 'quote', target.paragraph), {
+      single('reviseQuote', () => addQuote(id, 'quote', target.paragraph), {
         icon: 'quote',
         hint: 'Ctrl+L',
         disabled: off,
       }),
-      item('askReference', () => addQuote(id, 'reference', target.paragraph), {
+      single('askReference', () => addQuote(id, 'reference', target.paragraph), {
         icon: 'question',
         hint: 'Ctrl+Shift+L',
       }),
-      ...(!target.paragraph
-        ? [item('polish', undefined, { icon: 'ai', sub: 'ai', disabled: off })]
-        : []),
+      item('nativeActions', undefined, { icon: 'ai', sub: 'ai', disabled: off }),
     ],
     target.paragraph
       ? []
       : [
-          item('editNode', edit, { icon: 'edit', disabled: off }),
+          single('editNode', edit, { icon: 'edit', disabled: off }),
           ...(node.kind !== 'preamble'
             ? [
-                item('menuChild', () => c.add(true, node), {
+                single('menuChild', () => c.add(true, node, 'menu'), {
                   icon: 'child',
                   hint: 'Tab',
                   disabled: off,
@@ -218,32 +243,68 @@ export function NodeMenu({
             : []),
           ...(parent
             ? [
-                item('menuSibling', () => c.add(false, node), {
+                single('menuSibling', () => c.add(false, node, 'menu'), {
                   icon: 'sibling',
                   hint: 'Enter',
                   disabled: off,
                 }),
-                item('up', () => c.moveSelected(-1, id), {
+              ]
+            : []),
+          ...(parent || bulk
+            ? [
+                item('up', () => c.moveSelected(-1, scope.ids), {
                   icon: 'arrowUp',
                   hint: 'Alt+↑',
-                  disabled: off || parent.children[0].id === id,
+                  disabled: structureOff || !block || block.first === 0,
                 }),
-                item('down', () => c.moveSelected(1, id), {
+                item('down', () => c.moveSelected(1, scope.ids), {
                   icon: 'arrowDown',
                   hint: 'Alt+↓',
-                  disabled: off || parent.children.at(-1)?.id === id,
+                  disabled:
+                    structureOff || !block || block.last === block.parent.children.length - 1,
                 }),
-                item('moveTarget', undefined, { icon: 'moveTo', sub: 'move', disabled: off }),
+                item('moveTarget', undefined, {
+                  icon: 'moveTo',
+                  sub: 'move',
+                  disabled: structureOff,
+                }),
               ]
             : []),
         ],
-    destinations
-      .filter(([view]) => view !== c.view)
-      .map(([view, key, icon]) => item(key, () => locate(view), { icon })),
+    [
+      ...destinations
+        .filter(([view]) => view !== c.view)
+        .map(([view, key, icon]) => single(key, () => locate(view), { icon })),
+      ...(!target.paragraph
+        ? [
+            ...(parent
+              ? [
+                  single(
+                    bulk || mixed ? 'foldSiblingsSingle' : 'foldSiblings',
+                    () => c.navigation.fold({ id, scope: 'siblings', collapsed: true }),
+                    { icon: 'list', disabled: off || bulk || mixed },
+                  ),
+                ]
+              : []),
+            ...(hasSubtrees
+              ? [
+                  item('expandSubtree', () => foldSubtrees(false), {
+                    icon: 'down',
+                    disabled: off || mixed,
+                  }),
+                  item('foldSubtree', () => foldSubtrees(true), {
+                    icon: 'right',
+                    disabled: off || mixed,
+                  }),
+                ]
+              : []),
+          ]
+        : []),
+    ],
     target.paragraph
       ? []
       : [
-          item(
+          single(
             'copyNode',
             () =>
               copyNodeText(
@@ -254,34 +315,35 @@ export function NodeMenu({
               ),
             { icon: 'copy' },
           ),
-          item(
+          single(
             readable ? 'pasteBodyEnd' : 'pasteShortcut',
             () => c.menuPaste(id, target.element, readable),
             { icon: 'paste', disabled: c.busy || !!c.recovery },
           ),
           ...(node.children.length
-            ? [item('fold', () => c.navigation.toggleFold(id), { icon: 'down' })]
+            ? [single('fold', () => c.navigation.toggleFold(id), { icon: 'down', disabled: off })]
             : []),
-          ...(parent
+          ...(parent || bulk
             ? [
-                item(
-                  'remove',
-                  async () => {
-                    await c.remove([id], true);
-                  },
-                  { icon: 'trash', danger: true, hint: 'Del', disabled: off },
-                ),
+                item('remove', () => c.remove(scope.ids), {
+                  icon: 'trash',
+                  danger: true,
+                  hint: 'Del',
+                  disabled: structureOff,
+                }),
               ]
             : []),
         ],
   ];
+  const selectedLabel = c.t('selectionCount').replace('{n}', String(scope.cards.length));
+  const menuGroups = bulk
+    ? [
+        { label: selectedLabel, items: groups.flat().filter((it) => !it.single) },
+        { label: c.targetLine('onlyNode', [id]), items: groups.flat().filter((it) => it.single) },
+      ]
+    : groups.map((items, i) => ({ items, label: c.t(groupLabels[i]) }));
   function openChild(which: Submenu, el: HTMLButtonElement, focus: boolean) {
     if (off) return;
-    if (which === 'instruction') {
-      c.setInstruction(c.instructionFor(scope), scope);
-      setSub(which);
-      return;
-    }
     trigger.current = el;
     setSub(which);
     if (focus)
@@ -298,16 +360,6 @@ export function NodeMenu({
       (e.shiftKey && e.key !== 'Tab')
     )
       return;
-    if (sub === 'instruction') {
-      const fields = e.currentTarget.querySelectorAll('textarea:enabled,button:enabled');
-      const edge = e.shiftKey ? fields[0] : fields[fields.length - 1];
-      if (e.key === 'Escape' || (e.key === 'Tab' && e.target === edge)) {
-        e.stopPropagation();
-        e.preventDefault();
-        dismiss();
-      }
-      return;
-    }
     const buttons = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled')];
     const current = e.target as HTMLButtonElement,
       index = buttons.indexOf(current);
@@ -346,7 +398,7 @@ export function NodeMenu({
         disabled={it.disabled || (nested && off)}
         onPointerEnter={(e) => {
           if (!nested) {
-            if (it.sub) openChild(it.sub, e.currentTarget, false);
+            if (it.sub && !it.disabled) openChild(it.sub, e.currentTarget, false);
             else setSub(undefined);
           }
         }}
@@ -371,22 +423,25 @@ export function NodeMenu({
   const destinationsForMove = sub === 'move' ? c.moveDestinations(scope.ids) : [];
   const subItems =
     sub === 'ai'
-      ? c.profile.type !== 'regulation'
-        ? writingActions.map((a) => ({
-            label: c.language.startsWith('zh') ? a.zh : a.en,
-            action: () => c.ai('polish', { nodeScope: scope, action: a }),
-          }))
-        : [
-            item('menuPolish', () => c.ai('polish', { nodeScope: scope, task: '' })),
-            item('menuTitle', () => c.ai('title', { nodeScope: scope, task: '' })),
-            ...(node.kind === 'preamble'
-              ? []
-              : [
-                  item('menuExpand', () =>
-                    c.ai('expand', { nodeScope: scope, task: '', depth: 'one' }),
-                  ),
-                ]),
-          ]
+      ? [
+          item('writeHere', () => {
+            if (!explicit)
+              c.chooseItems(target.paragraph ? [c.pickScope(id, target.paragraph)] : scope.cards);
+            openWriting();
+          }),
+          item('menuTitle', () => c.ai('title', { nodeScope: scope, task: '' }), {
+            disabled: !!target.paragraph || !scope.ids.length,
+          }),
+          ...(c.rows.some((r) => selected.has(r.node.id) && r.node.kind === 'preamble')
+            ? []
+            : [
+                item(
+                  'menuExpand',
+                  () => c.ai('expand', { nodeScope: scope, task: '', depth: 'one' }),
+                  { disabled: !!target.paragraph || !scope.ids.length },
+                ),
+              ]),
+        ]
       : sub === 'move'
         ? destinationsForMove.map((r) => ({
             label: c.labels.get(r.node.id) ?? r.node.title,
@@ -404,29 +459,33 @@ export function NodeMenu({
       >
         <div className="mw-menu-target">
           <strong>
-            {target.paragraph
-              ? c.targetLine('onlyParagraph', scope.ids, target.paragraph)
-              : c.targetLine('onlyNode', scope.ids)}
+            {bulk
+              ? selectedLabel
+              : target.paragraph
+                ? c.targetLine('onlyParagraph', [id], target.paragraph)
+                : covered
+                  ? c.t('coveredOnlySection')
+                  : explicit && scope.bodyIds.length > 1
+                    ? c.targetLine('bodyScopeNames', scope.bodyIds)
+                    : c.targetLine('onlyNode', [id])}
           </strong>
-          {c.targets.ids.length > 1 && (
-            <small>{c.t('useTopForSelection').replace('{n}', String(c.targets.ids.length))}</small>
-          )}
+
+          {c.view === 'preview' && !target.paragraph && <small>{c.t('foldTreeHint')}</small>}
+          {bulk && rootSelected && <small>{c.t('menuRootProtected')}</small>}
+          {bulk && !rootSelected && !block && <small>{c.t('moveContiguous')}</small>}
+          {mixed && <small>{c.t('menuWholeNodes')}</small>}
         </div>
-        {sub === 'instruction' ? (
-          <InstructionForm editor={c} nodeScope={scope} beforeSend={dismiss} />
-        ) : (
-          groups.map(
-            (group, i) =>
-              group.length > 0 && (
-                <div role="group" key={i} aria-label={c.t(groupLabels[i])}>
-                  <div className="mw-menu-group-label">{c.t(groupLabels[i])}</div>
-                  {group.map((it) => button(it))}
-                </div>
-              ),
-          )
+        {menuGroups.map(
+          ({ label, items }, i) =>
+            items.length > 0 && (
+              <div role="group" key={label} aria-label={label}>
+                {(!bulk || i > 0) && <div className="mw-menu-group-label">{label}</div>}
+                {items.map((it) => button(it))}
+              </div>
+            ),
         )}
       </div>
-      {sub && sub !== 'instruction' && !off && (
+      {sub && !off && (
         <div
           className="mw-node-menu mw-submenu"
           role="menu"
@@ -435,8 +494,6 @@ export function NodeMenu({
           onKeyDown={(e) => key(e, true)}
         >
           {subItems.map((it) => button(it, true))}
-          {sub === 'ai' &&
-            button(item('customNodeAction', undefined, { sub: 'instruction' }), true)}
         </div>
       )}
     </>

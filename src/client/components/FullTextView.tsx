@@ -1,10 +1,10 @@
 import { breakpoints, printLayout, styleTokens } from '../../style-tokens.ts';
 import { margins } from '../../document-profile.ts';
 import React, { useMemo, useEffect, useLayoutEffect, useState, useRef } from 'react';
+import { reviewIndex, displayedReviews } from '../review-selection.ts';
+import { InlineProposal, usePaperReview } from './AiReview.tsx';
 import { InlineEditor } from './InlineEditor.tsx';
 import { numberedTitles } from '../../numbering.ts';
-import { flatten, type MindNode } from '../../model.ts';
-import { ancestors } from '../navigation.ts';
 import {
   projectPaper,
   markPaper,
@@ -14,10 +14,21 @@ import {
 import { paperRun } from '../paper-run.ts';
 import { usePageLayout } from '../hooks/usePageLayout.ts';
 import type { useBlockQuotes } from '../hooks/useBlockQuotes.ts';
+import { itemKey, uniqueItems } from '../selection.ts';
 import { composing } from '../keyboard.ts';
 import { Icon } from './Icon.tsx';
 import { type WithEditor } from './toolbar.tsx';
-function ParagraphHint({ value }: { value: string }) {
+import { scopeMark, scopeSections, scopeWords } from '../scope-presentation.ts';
+import { isBranch } from '../../selection-scope.ts';
+function PaperLabel({
+  value,
+  scope = false,
+  spans,
+}: {
+  value: string;
+  scope?: boolean;
+  spans: PreviewParagraph['spans'];
+}) {
   const hint = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
     const chip = hint.current,
@@ -25,32 +36,47 @@ function ParagraphHint({ value }: { value: string }) {
     if (!chip || !paragraph || !paragraph.closest('.mw-paper')) return;
     const ink = document.createRange();
     ink.selectNodeContents(paragraph);
-    ink.setEndBefore(chip);
+    if (scope) ink.setStartAfter(chip);
+    else ink.setEndBefore(chip);
     const position = () => {
-      chip.dataset.fits = '';
-      const box = chip.getBoundingClientRect();
-      if (
-        Array.from(ink.getClientRects()).some(
-          (line) =>
-            line.left < box.right &&
-            line.right > box.left &&
-            line.top < box.bottom &&
-            line.bottom > box.top,
+      const lines = Array.from(ink.getClientRects());
+      for (const edge of scope ? ['top', 'bottom'] : ['bottom']) {
+        chip.dataset.fits = edge;
+        const box = chip.getBoundingClientRect();
+        if (
+          !lines.some(
+            (line) =>
+              line.left < box.right &&
+              line.right > box.left &&
+              line.top < box.bottom &&
+              line.bottom > box.top,
+          )
         )
-      )
-        delete chip.dataset.fits;
+          return;
+      }
+      delete chip.dataset.fits;
     };
     position();
     const observer = new ResizeObserver(position);
     observer.observe(paragraph);
     return () => observer.disconnect();
-  }, [value]);
-  return <span ref={hint} className="mw-quote-hint" aria-hidden="true" data-hint={value} />;
+  }, [value, scope, spans]);
+  return scope ? (
+    <span ref={hint} className="mw-paper-scope" aria-hidden="true">
+      {value}
+    </span>
+  ) : (
+    <span ref={hint} className="mw-quote-hint" aria-hidden="true" data-hint={value} />
+  );
 }
 
 type PaperInteraction = React.HTMLAttributes<HTMLParagraphElement> & {
   'data-quote-hint': string;
   'data-state'?: string;
+  'data-scope-mark'?: ReturnType<typeof scopeMark>;
+  'data-scope-badge'?: string;
+  'data-writing-label'?: string;
+  'data-scope-part'?: boolean;
 };
 function PageParagraph({
   paragraph: p,
@@ -59,7 +85,7 @@ function PageParagraph({
 }: WithEditor & { paragraph: PreviewParagraph; interaction?: PaperInteraction }) {
   const [hover, setHover] = useState(false),
     [focus, setFocus] = useState(false);
-  const hovered = !!interaction && (hover || focus);
+  const hovered = !!interaction && c.drawer !== 'ai-review' && !c.locked && (hover || focus);
   const place = p.review,
     versions = p.versions ?? [];
   const ink = p.spans.map((span, i) => {
@@ -86,6 +112,15 @@ function PageParagraph({
       data-deleted={p.deleted || undefined}
       data-joins-next={p.joinsNext || undefined}
     >
+      {interaction?.['data-writing-label'] && (
+        <span className="mw-paper-writing-label">
+          {interaction['data-state'] === 'applied' && <Icon name="check" />}
+          {interaction['data-writing-label']}
+        </span>
+      )}
+      {interaction?.['data-scope-badge'] && (
+        <PaperLabel value={interaction['data-scope-badge']} scope spans={p.spans} />
+      )}
       {(p.badge || tools) && (
         <span className="mw-paper-caption">
           {p.badge && (
@@ -125,15 +160,24 @@ function PageParagraph({
       ) : (
         ink
       )}
-      {hovered && interaction && <ParagraphHint value={interaction['data-quote-hint']} />}
+      {hovered && interaction && (
+        <PaperLabel value={interaction['data-quote-hint']} spans={p.spans} />
+      )}
     </p>
   );
 }
 const emptyPaper: PreviewParagraph[] = [];
-const quoteKey = (id: string, paragraph?: number) => JSON.stringify([id, paragraph]);
+const noReviews = new Map();
+const quoteKey = (nodeId: string, paragraph?: number) => itemKey({ nodeId, paragraph });
 type QuoteProps = WithEditor & { quotes: ReturnType<typeof useBlockQuotes> };
-export function FullTextView({ editor: c, quotes }: QuoteProps) {
-  const pointerStart = useRef<{ x: number; y: number }>();
+export function FullTextView({
+  editor: c,
+  quotes,
+  covered = false,
+}: QuoteProps & { covered?: boolean }) {
+  const flow = usePaperReview();
+  const reviewing = c.drawer === 'ai-review';
+  const pointerStart = useRef<{ x: number; y: number; pointerType: string }>();
   const live = useRef({ c, quotes });
   live.current = { c, quotes };
   const quoted = new Set(
@@ -144,24 +188,67 @@ export function FullTextView({ editor: c, quotes }: QuoteProps) {
       .filter((q) => !q.reviewBatch && q.stale)
       .map((q) => quoteKey(q.nodeId, q.paragraph)),
   );
+  if (quotes.canSync) {
+    quoted.clear();
+    for (const item of c.targets.cards)
+      if (!item.reviewBatch) quoted.add(quoteKey(item.nodeId, item.paragraph));
+  }
   const stops = new Set<string>();
+  const paintedNodes = new Set<string>();
   function interact(p: PreviewParagraph, fragment: string) {
     const id = p.id;
-    const paragraph = c.profile.legacy ? undefined : p.bodyOrdinal;
+    const paragraph = p.bodyOrdinal;
     const place = p.review;
     const key = place?.item.key ?? quoteKey(id, paragraph);
     const stop = place?.item.key ?? quoteKey(id, p.bodyOrdinal);
     const first = !stops.has(stop);
     stops.add(stop);
-    const active = !place && quoted.has(key);
+    const owners = c.targets.byNode.get(id);
+    const activeOwners =
+      owners?.filter((i) => !i.reviewBatch && (!i.paragraph || i.paragraph === paragraph)) ?? [];
+    const active = !place && (activeOwners.length > 0 || (!quotes.canSync && quoted.has(key)));
+    const firstLine = !place && !paintedNodes.has(id);
+    if (!place) paintedNodes.add(id);
+    // An article or preamble can start with its body on the same line as its number.
+    const explicitPart = !!p.bodyOrdinal && activeOwners.some((i) => i.paragraph === p.bodyOrdinal);
+    const mark =
+      !place && active
+        ? scopeMark(owners, id, firstLine && !explicitPart ? undefined : p.bodyOrdinal)
+        : undefined;
+    const badgeOwner =
+      first &&
+      activeOwners.find(
+        (i) =>
+          i.nodeId === id &&
+          (explicitPart
+            ? i.paragraph === paragraph && !!i.readOnly === (mark === 'reference')
+            : firstLine && !i.paragraph),
+      );
+    const size = badgeOwner && isBranch(badgeOwner) && c.scopeModel.measure(badgeOwner);
+    const badge = badgeOwner
+      ? [
+          badgeOwner.readOnly && c.t('scopeRead'),
+          explicitPart && c.t('paragraphNumber').replace('{n}', String(paragraph)),
+          size && scopeSections(c, size.sections),
+          size && scopeWords(c, size.words, true),
+        ]
+          .filter(Boolean)
+          .join(' · ')
+      : undefined;
     const hint = c.t(
       place
-        ? 'pendingPaperHint'
+        ? 'inPlaceHint'
         : stale.has(key)
-          ? 'refreshQuoteHint'
-          : active
-            ? 'unquoteHint'
-            : 'quoteHint',
+          ? 'staleSelectionHint'
+          : active &&
+              quotes.canSync &&
+              !activeOwners.some((i) => quotes.quotedItems.has(itemKey(i)))
+            ? 'dockParagraphHint'
+            : active
+              ? quoted.size > 1 && quotes.canSync
+                ? 'onlySelectHint'
+                : 'unquoteHint'
+              : 'quoteHint',
     );
     const savedState = c.nodeStatus(id, p.bodyOrdinal ?? 'heading');
     const state = place
@@ -171,11 +258,28 @@ export function FullTextView({ editor: c, quotes }: QuoteProps) {
       : savedState === 'pending'
         ? undefined
         : savedState;
-    function activate() {
+    function activate(e?: React.MouseEvent, pointerType?: string) {
+      if (live.current.c.locked) return;
       const { c, quotes } = live.current;
       if (place) return c.activatePaperSuggestion(place.item.key);
       c.navigation.markReading(id);
-      void c.perform(() => quotes.add(id, undefined, paragraph));
+      if (!quotes.canSync) {
+        void c.perform(() =>
+          e ? quotes.copyOnly(id, paragraph) : quotes.add(id, undefined, paragraph),
+        );
+        return;
+      }
+      c.selectItem(
+        { nodeId: id, paragraph },
+        {
+          ctrlKey: !e || e.ctrlKey,
+          metaKey: !!e?.metaKey,
+          shiftKey: !!e?.shiftKey,
+          detail: e?.detail,
+          nativeEvent: pointerType ? ({ pointerType } as PointerEvent) : e?.nativeEvent,
+        },
+        paperOrder,
+      );
     }
     return {
       'data-fragment': fragment,
@@ -183,27 +287,69 @@ export function FullTextView({ editor: c, quotes }: QuoteProps) {
       'data-paste-after': place ? undefined : (p.bodyOrdinal ?? 0),
       role: 'button',
       tabIndex: first ? 0 : -1,
-      'aria-label': `${c.labels.get(id) ?? place?.item.entry.title ?? id}${paragraph ? ' · ' + c.t('paragraphNumber').replace('{n}', String(paragraph)) : ''}${state === 'pending' ? ' · ' + c.t('reviewState') : ''} · ${hint}`,
+      'aria-label': [
+        c.labels.get(id) ?? place?.item.entry.title ?? id,
+        paragraph && c.t('paragraphNumber').replace('{n}', String(paragraph)),
+        mark === 'reference' && c.t('scopeRead'),
+        state === 'pending' && c.t('reviewState'),
+        state === 'processing' && c.t('busyState'),
+        hint,
+      ]
+        .filter(Boolean)
+        .join(' · '),
       'aria-pressed': place ? undefined : active,
       title: place ? hint : undefined,
       'data-quote-hint': hint,
       'data-quoted': active,
+      'data-scope-mark': state || reviewing || c.locked ? undefined : mark,
+      'data-scope-part': (!state && !reviewing && !c.locked && explicitPart) || undefined,
+      'data-scope-badge': !state && !reviewing && !c.locked ? badge : undefined,
+      'data-writing-label':
+        state === 'processing' &&
+        first &&
+        (firstLine || c.nodeStatus(id, 'heading') !== 'processing')
+          ? c.t('busyState')
+          : state === 'applied' && firstLine
+            ? c.t('appliedState')
+            : undefined,
       'data-state': state,
-      onPointerDown: (e: React.PointerEvent) => {
-        pointerStart.current = { x: e.clientX, y: e.clientY };
+      onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
+        pointerStart.current = { x: e.clientX, y: e.clientY, pointerType: e.pointerType };
+        if (e.shiftKey && e.button === 0 && !place && !live.current.c.inlineEdit) {
+          e.preventDefault();
+          const text = window.getSelection();
+          if (text?.anchorNode && e.currentTarget.closest('.mw-preview')?.contains(text.anchorNode))
+            text.removeAllRanges();
+          e.currentTarget.focus({ preventScroll: true });
+        }
+      },
+      onMouseDown: (e: React.MouseEvent) => {
+        if (e.shiftKey && e.button === 0 && !place && !live.current.c.inlineEdit)
+          e.preventDefault();
       },
       onClick: (e: React.MouseEvent) => {
+        if (live.current.c.inlineEdit) return;
         const start = pointerStart.current;
         pointerStart.current = undefined;
         if (
           (start && Math.hypot(e.clientX - start.x, e.clientY - start.y) > 4) ||
-          window.getSelection()?.isCollapsed === false
+          (!e.shiftKey && window.getSelection()?.isCollapsed === false)
         )
           return;
-        activate();
+        activate(e, start?.pointerType);
+      },
+      onDoubleClick: (e: React.MouseEvent) => {
+        if (place || live.current.c.inlineEdit || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        const editor = live.current.c;
+        const node = editor.rows.find((row) => row.node.id === id)?.node;
+        if (node) editor.beginInlineEdit(node, fragment, 'preview', { nodeId: id, paragraph });
       },
       onKeyDown: (e: React.KeyboardEvent) => {
-        if (composing(e.nativeEvent) || (e.target as HTMLElement | undefined)?.closest?.('button'))
+        if (
+          live.current.c.inlineEdit ||
+          composing(e.nativeEvent) ||
+          (e.target as HTMLElement | undefined)?.closest?.('button')
+        )
           return;
         if (e.key === 'F2') {
           e.preventDefault();
@@ -211,7 +357,7 @@ export function FullTextView({ editor: c, quotes }: QuoteProps) {
           if (place) return;
           const { c } = live.current;
           const node = c.rows.find((row) => row.node.id === id)?.node;
-          if (node) c.beginInlineEdit(node, fragment);
+          if (node) c.beginInlineEdit(node, fragment, 'preview', { nodeId: id, paragraph });
           return;
         }
         if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -223,6 +369,13 @@ export function FullTextView({ editor: c, quotes }: QuoteProps) {
       },
     };
   }
+  const preview = useMemo(() => {
+    const receipt = c.progress?.batch;
+    const entry = receipt?.entries.find((e) => e.id === c.previewSection);
+    return c.locked && receipt && entry
+      ? displayedReviews(reviewIndex([{ ...receipt, entries: [entry] }], c.rows), [])
+      : noReviews;
+  }, [c.progress, c.previewSection, c.locked, c.rows]);
   const cache = useMemo<PaperDiffCache>(() => new Map(), [c.snapshot?.token]);
   const work = useMemo(() => {
     if (!c.snapshot) return;
@@ -230,8 +383,9 @@ export function FullTextView({ editor: c, quotes }: QuoteProps) {
       c.snapshot.root,
       c.profile,
       c.articleTitle,
-      c.review.displayed,
-      c.paperMode,
+      reviewing ? c.review.displayed : preview,
+      c.locked ? 'markup' : c.paperMode,
+      reviewing || !!preview.size,
     );
     const iterator = markPaper(plan, cache);
     const initial = iterator.next();
@@ -244,6 +398,9 @@ export function FullTextView({ editor: c, quotes }: QuoteProps) {
     c.profile.matchPosition,
     c.profile.prefixes,
     c.review.displayed,
+    preview,
+    c.locked,
+    reviewing,
     c.paperMode,
     cache,
   ]);
@@ -264,33 +421,18 @@ export function FullTextView({ editor: c, quotes }: QuoteProps) {
     : finished && finished.work === work
       ? finished.paragraphs
       : emptyPaper;
-  const visibleNodes = useMemo(
-    () => new Map(c.visible.map((r) => [r.node.id, r.node])),
-    [c.visible],
-  );
   const current = c.review.current;
-  const reveal =
-    current &&
-    (!visibleNodes.has(current.entry.id) ||
-      (current.entry.field === 'children' && visibleNodes.get(current.entry.id)?.collapsed))
-      ? current.entry.id
-      : undefined;
-  const revealChildren = !!reveal && current?.entry.field === 'children';
-  const visibleParagraphs = useMemo(() => {
-    let nodes = visibleNodes;
-    if (reveal && c.navigation.projected) {
-      const path = ancestors(c.navigation.projected, reveal);
-      const opened = new Set((revealChildren ? path : path.slice(0, -1)).map((n) => n.id));
-      const visit = (n: MindNode): MindNode =>
-        opened.has(n.id) ? { ...n, collapsed: false, children: n.children.map(visit) } : n;
-      nodes = new Map(flatten(visit(c.navigation.projected), true).map((r) => [r.node.id, r.node]));
-    }
-    return paragraphs.filter((p) =>
-      p.owner ? nodes.has(p.owner) && !nodes.get(p.owner)!.collapsed : nodes.has(p.id),
-    );
-  }, [paragraphs, visibleNodes, reveal, revealChildren, c.navigation.projected]);
+  const paperOrder = useMemo(
+    () =>
+      uniqueItems(
+        paragraphs
+          .filter((p) => !p.review)
+          .map((p) => ({ nodeId: p.id, paragraph: p.bodyOrdinal })),
+      ),
+    [paragraphs, c.profile.legacy],
+  );
   const reflow = c.navigation.editorWidth < breakpoints.panel;
-  const layout = usePageLayout(visibleParagraphs, c.fontSize, !reflow, c.pageStyle);
+  const layout = usePageLayout(paragraphs, c.fontSize, !reflow, c.pageStyle);
   const { left, right, top, bottom, footer } = margins[c.pageStyle];
   const font = {
     '--mw-print-size': `${c.pageStyle === 'standard' ? printLayout.standard.bodyPt : c.fontSize}pt`,
@@ -302,7 +444,7 @@ export function FullTextView({ editor: c, quotes }: QuoteProps) {
   useLayoutEffect(() => {
     c.navigation.previewReady();
   }, [
-    visibleParagraphs,
+    paragraphs,
     layout.pages,
     layout.scale,
     reflow,
@@ -316,9 +458,10 @@ export function FullTextView({ editor: c, quotes }: QuoteProps) {
         : undefined,
     [c.inlineEdit?.id, c.snapshot?.root, c.scheme, c.profile.matchPosition, c.profile.prefixes],
   );
-  let placed = false;
-  const pages =
-    reflow || (c.inlineEdit && !layout.pages.length) ? [visibleParagraphs] : layout.pages;
+  let placed = false,
+    placedReview = false;
+  const editingKey = flow?.editing ? flow.current?.key : undefined;
+  const pages = reflow || (c.inlineEdit && !layout.pages.length) ? [paragraphs] : layout.pages;
   const anchor = c.inlineEdit?.fragment;
   const hasAnchor =
     anchor &&
@@ -327,6 +470,21 @@ export function FullTextView({ editor: c, quotes }: QuoteProps) {
     );
   function render(p: PreviewParagraph, i: number, page: number) {
     const fragment = page + '/' + i;
+    if (editingKey && p.review?.item.key === editingKey) {
+      if (placedReview) return null;
+      placedReview = true;
+      return (
+        <div
+          key={editingKey}
+          data-indent={p.indent}
+          data-kind={p.kind}
+          data-depth={p.depth}
+          className="mw-proposal-line"
+        >
+          <InlineProposal editor={c} />
+        </div>
+      );
+    }
     if (!placed && !p.review && p.id === c.inlineEdit?.id && (!hasAnchor || anchor === fragment)) {
       placed = true;
       return (
@@ -344,26 +502,30 @@ export function FullTextView({ editor: c, quotes }: QuoteProps) {
   const painted = useMemo(
     () => pages.map((pp, page) => pp.map((p, i) => render(p, i, page))),
     [
-      visibleParagraphs,
+      paragraphs,
       layout.pages,
+      editingKey,
       reflow,
       quoteState,
+      c.navigation.items,
+      quotes.canSync,
       c.inlineEdit,
       c.language,
       c.labels,
       c.locked,
+      reviewing,
       c.activeIds,
       c.nodeStatusKey,
       c.conflicts,
     ],
   );
   const templates = useMemo(
-    () => visibleParagraphs.map((p, i) => <PageParagraph key={i} paragraph={p} editor={c} />),
-    [visibleParagraphs, c.language],
+    () => paragraphs.map((p, i) => <PageParagraph key={i} paragraph={p} editor={c} />),
+    [paragraphs, c.language],
   );
   useLayoutEffect(() => {
     const port = layout.viewport.current;
-    if (!port || !current) return;
+    if (!port || !current || !reviewing) return;
     const parts = Array.from(
       port.querySelectorAll<HTMLElement>('article p[data-review-key]'),
     ).filter((p) => p.dataset.reviewKey === current.key);
@@ -375,7 +537,7 @@ export function FullTextView({ editor: c, quotes }: QuoteProps) {
         const paper = Array.from(port.querySelectorAll<HTMLElement>('article p[data-node-id]'));
         anchor = paper.find((p) => p.dataset.nodeId === current.entry.id);
         const last = paper.at(-1);
-        // Folding the previous item's path may leave the viewport in the navigation end padding.
+        // A removed target may leave the viewport in the navigation end padding.
         if (!anchor && last && last.getBoundingClientRect().bottom <= box.top) anchor = last;
       }
       if (anchor) {
@@ -385,27 +547,45 @@ export function FullTextView({ editor: c, quotes }: QuoteProps) {
       }
     }
     return () => parts.forEach((p) => p.removeAttribute('aria-current'));
-  }, [
-    current?.key,
-    c.review.locate,
-    layout.pages,
-    visibleParagraphs,
-    reflow,
-    layout.scale,
-    c.drawer,
-  ]);
+  }, [current?.key, c.review.locate, layout.pages, paragraphs, reflow, layout.scale, c.drawer]);
   if (!c.snapshot) return null;
   return (
     <>
-      <small className="mw-quote-usage" data-reviewing={!!current}>
-        {c.t(current ? 'paperQuoteUsage' : 'previewQuoteUsage')}
-      </small>
+      <div
+        className="mw-quote-usage"
+        data-reviewing={reviewing}
+        data-locked={c.locked || undefined}
+      >
+        <span>
+          {c.t(
+            c.locked
+              ? 'previewLocked'
+              : reviewing
+                ? editingKey
+                  ? 'editAtText'
+                  : 'inPlaceHint'
+                : covered
+                  ? 'fullSelectionHint'
+                  : 'previewQuoteUsage',
+          )}
+        </span>
+        {reviewing && !editingKey && (
+          <span className="mw-paper-modes">
+            {(['markup', 'effect'] as const).map((m) => (
+              <button key={m} aria-pressed={c.paperMode === m} onClick={() => c.setPaperMode(m)}>
+                {c.t(m)}
+              </button>
+            ))}
+          </span>
+        )}
+      </div>
       {work && !work.initial.done && finished?.work !== work && (
         <small role="status">{c.t('layingOutReview')}</small>
       )}
       <div
         className="mw-preview"
         data-layout={c.pageStyle}
+        data-writing={c.locked || reviewing || undefined}
         data-editing={!!c.inlineEdit}
         aria-label={c.t('exportTitle')}
         onScroll={c.navigation.onScroll}
@@ -459,7 +639,6 @@ export function FullTextView({ editor: c, quotes }: QuoteProps) {
 
 export function QuoteFeedback({ editor: c, quotes }: QuoteProps) {
   const fallbackLine = quotes.fallback && '> ' + quotes.fallback.text;
-  const quoted = new Set(quotes.quotes.map((q) => q.code));
   return (
     <>
       {fallbackLine && (
@@ -485,16 +664,6 @@ export function QuoteFeedback({ editor: c, quotes }: QuoteProps) {
           <button aria-label={c.t('close')} onClick={() => quotes.setFallback(undefined)}>
             <Icon name="close" />
           </button>
-        </div>
-      )}
-      {c.view === 'preview' && quoted.size > 0 && (
-        <div className="mw-quote-bar">
-          <span role="status">{c.t('quoteCount').replace('{n}', String(quoted.size))}</span>
-          {quotes.canClear ? (
-            <button onClick={quotes.clear}>{c.t('clearQuotes')}</button>
-          ) : (
-            <small>{c.t('clearQuoteHint')}</small>
-          )}
         </div>
       )}
     </>

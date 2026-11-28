@@ -1,25 +1,34 @@
 import { reviewKey, type ReviewDraft, type RevisionPin } from '../../suggestions.ts';
 import { useReviewSelection } from '../review-selection.ts';
 import type { PaperMode } from '../paper-projection.ts';
-import { breakpoints, printLayout } from '../../style-tokens.ts';
+import { printLayout, type EditorStyle } from '../../style-tokens.ts';
 import { profileFor, type DocumentType, type PageStyle } from '../../document-profile.ts';
-import type { BlockQuote } from '../../quotes.ts';
+import { scopeKindOf, isBranch } from '../../selection-scope.ts';
+import { isReferenceQuote, type BlockQuote, type ResolvedQuote } from '../../quotes.ts';
 import { naturalParagraphs } from '../../paragraphs.ts';
 import { numberedTitles } from '../../numbering.ts';
 import { checkReferences } from '../../references.ts';
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from 'react';
-import { flatten, type MindNode, type Operation, type Expansion } from '../../model.ts';
+import {
+  flatten,
+  selectedRoots,
+  type DeletionReceipt,
+  type MindNode,
+  type Operation,
+  type Expansion,
+} from '../../model.ts';
 import { type Numbering, type ArticleTitle } from '../../format.ts';
 import { documentCopy, type CopyKey } from '../../locales.ts';
 import { nodeTitleParts, type MapCardSource } from '../map-card.ts';
-import { ancestors } from '../navigation.ts';
+import { ancestors, siblingBlock } from '../navigation.ts';
 import { documentKey } from '../types.ts';
 import type { Snapshot, State, EditorProps, Draft } from '../types.ts';
 import { OperationQueue } from '../operation-queue.ts';
@@ -38,10 +47,20 @@ import {
   writePreferences,
   type DocumentPreferences,
 } from '../preferences.ts';
+/* Typeset style. */
+import { useEditorStyle } from '../editor-style.ts';
 import { healthy, pollFailed, retryDelay } from '../poll-health.ts';
 import { composing, nodeCommand } from '../keyboard.ts';
 import { headingIndex, projectHeading, type NewHeading } from '../new-heading.ts';
-import { useOnboarding } from '../onboarding.ts';
+import {
+  clickSelection,
+  itemKey,
+  addressKey,
+  nodeItems,
+  type SelectionItem,
+  type SelectionSource,
+} from '../selection.ts';
+import { preferChapterHint, useOnboarding } from '../onboarding.ts';
 import {
   parsePaste,
   cleanPasteText,
@@ -54,10 +73,16 @@ import {
 import { paragraphAnchor, type ReadingAnchor } from '../reading.ts';
 import { copiedNodeTitle } from '../node-clipboard.ts';
 import type { RevisionRow } from '../../revisions.ts';
-import type { ReviewedBatch, ReviewReceipt, SuggestionEdit } from '../../suggestions.ts';
+import type {
+  BulkResult,
+  BulkTarget,
+  ReviewedBatch,
+  ReviewReceipt,
+  SuggestionEdit,
+} from '../../suggestions.ts';
 import { cleanFilename } from '../../filenames.ts';
 import {
-  aiTargets,
+  instructionSelectionKey,
   actionTargetIds,
   instructionForSelection,
   writingInstruction,
@@ -103,11 +128,13 @@ function selectedAutoTitles(rows: ReturnType<typeof flatten>, selection: string[
 export function useEditor({
   sessionId,
   useTabInfo,
+  readComposer,
   request,
   initialLanguage,
   languageSource,
 }: EditorProps) {
-  const { tab } = useTabInfo();
+  const tabInfo = useTabInfo();
+  const { tab } = tabInfo;
   const hostLanguage = useSyncExternalStore(languageSource.subscribe, languageSource.get);
   const [language, setLanguage] = useState(initialLanguage);
   useEffect(() => setLanguage(hostLanguage), [hostLanguage]);
@@ -115,9 +142,28 @@ export function useEditor({
   const snapRef = useRef(snapshot);
 
   const [files, setFiles] = useState<State['files']>([]);
-  const [locked, setLocked] = useState(false);
+  const [generationStarted, setGenerationStarted] = useState<number | null>(null);
+  const locked = generationStarted !== null;
+  function setLocked(active: boolean) {
+    setGenerationStarted((since) => (active ? (since ?? Date.now()) : null));
+  }
+  const [progress, setProgress] = useState<State['progress']>();
+  const knownProgress = useRef<string>();
+  const [previewSection, setPreviewSection] = useState('');
+  const stoppedGeneration = useRef(false);
+  useEffect(() => {
+    if (!locked) {
+      knownProgress.current = undefined;
+      setProgress(undefined);
+      setPreviewSection('');
+    }
+  }, [locked]);
   const [recentAdoption, setRecentAdoption] = useState<string[]>([]);
-  const [activeIds, setActiveIds] = useState<string[]>([]);
+  const [activeScope, setActiveScope] = useState<NonNullable<State['scope']>>({
+    ids: [],
+    mode: '',
+  });
+  const { ids: activeIds, paragraphs: activeParagraphs } = activeScope;
   const [queueNotice, setQueueNotice] = useState<string | null>(null);
   const [integrityAlert, setIntegrityAlert] = useState<State['alert']>(null);
   const [drawer, setDrawer] = useState<
@@ -139,24 +185,48 @@ export function useEditor({
     | null
   >(null);
   const [menu, setMenu] = useState(false);
+  const [deletion, setDeletion] = useState<
+    Pick<DeletionReceipt, 'nodeCount' | 'pendingCount'> & { token: string }
+  >();
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [outlineEditing, setOutlineEditing] = useState<string>();
   const [exportReview, setExportReview] = useState<(ExportCheck & { format: ExportFormat }) | null>(
     null,
   );
-  const anchor = useRef<string>();
+  const anchor = useRef<SelectionItem>();
+  const treePointer = useRef<{ id?: string; type: string }>();
+  function rememberPointer(event: React.PointerEvent) {
+    treePointer.current = {
+      id: (event.target as Element).closest<HTMLElement>('[data-node-id]')?.dataset?.nodeId,
+      type: event.pointerType,
+    };
+  }
+  const deselectTimer = useRef<ReturnType<typeof setTimeout>>();
+  const syncSelection = useRef<(items: SelectionItem[]) => void>();
+  const selectionCard = useRef<(item: SelectionItem) => ResolvedQuote | undefined>();
+  const onAiSubmitted = useRef<() => void>();
+  const stopDeselect = () => clearTimeout(deselectTimer.current);
+  useEffect(() => stopDeselect, []);
   const [diagnostics, setDiagnosticsState] = useState<'import' | 'references' | null>(null);
   const [error, setError] = useState('');
   const [errorDetails, setErrorDetails] = useState('');
   const [exportFilename, setExportFilename] = useState('');
   const [suggestions, setSuggestions] = useState<ReviewedBatch[]>([]);
+  const [reviewSummary, setReviewSummary] = useState<{
+    adopted: number;
+    discarded: number;
+    edited: number;
+    historyIds: string[];
+    token: string;
+  }>();
   const [paperMode, setPaperMode] = useState<PaperMode>('markup');
   const [reviewDrafts, setReviewDrafts] = useState<ReviewDraft[]>([]);
   const [reviewRequest, setReviewRequest] = useState<{ key: string; digest: string }>();
   const [revising, setRevising] = useState<string[]>([]);
   const knownDrafts = useRef<string>();
   const knownSuggestions = useRef<string>();
+  const reviewSnapshot = useRef<string>();
   const [expansion, setExpansion] = useState<Expansion>('one');
   const [startAction, setStartAction] = useState<'structure' | 'paste' | 'new' | 'manual'>('new');
   const stateEpoch = useRef(0);
@@ -212,6 +282,20 @@ export function useEditor({
   const [creating, setCreating] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [preferences, setPreferences] = useState(defaultPreferences);
+  /* Typeset style. */
+  const [uiStyle, writeUiStyle] = useEditorStyle();
+  type SuspendedTitleEdit = {
+    kind: 'editing' | 'newHeading' | 'inline';
+    nodeId: string;
+    field?: 'title' | 'body';
+    selectionStart: number | null;
+    selectionEnd: number | null;
+    selectionDirection: 'forward' | 'backward' | 'none' | null;
+    documentId: string;
+  };
+  const suspendedEdit = useRef<SuspendedTitleEdit | null>(null);
+  const pendingCaretRestore = useRef<SuspendedTitleEdit | null>(null);
+  const previousUiStyle = useRef(uiStyle);
   const preferencesRef = useRef(preferences);
   const { articleTitle, fontSize, arabic } = preferences;
   const profile = profileFor(snapshot ?? {}, preferences.scheme);
@@ -239,12 +323,14 @@ export function useEditor({
     node: MindNode,
     fragment?: string,
     destination = view,
-    selectNode = true,
+    selectNode: boolean | SelectionItem = true,
   ) {
     if (!snapshot || locked || recovery) return;
     setPasteFeedback(undefined);
     setEditing(undefined);
-    if (selectNode) setSelection([node.id]);
+    stopDeselect();
+    if (selectNode)
+      chooseItems([typeof selectNode === 'object' ? selectNode : { nodeId: node.id }]);
     openDrawer(null);
     if (destination !== view) {
       navigation.reveal(node.id);
@@ -326,8 +412,7 @@ export function useEditor({
   const treeFocus = useRef<{ documentId: string; id: string }>();
   const focusRequest = useRef(0);
   const inputFile = useRef<HTMLInputElement>(null);
-  const dragId = useRef<string>();
-  const [drop, setDrop] = useState<{ id: string; zone: 'before' | 'inside' | 'after' }>();
+  const [moved, setMoved] = useState<{ title: string; token: string }>();
   const rows = useMemo(() => (snapshot ? flatten(snapshot.root) : []), [snapshot?.root]);
   const displayRoot = useMemo(
     () =>
@@ -348,7 +433,7 @@ export function useEditor({
         : new Map<string, import('../../numbering.ts').NumberedTitle>(),
     [displayRoot, profile.legacy, profile.matchPosition, profile.prefixes, scheme, arabic],
   );
-  const statuses = useMemo(() => {
+  const reviewStatuses = useMemo(() => {
     const result = new Map<string, 'applied' | 'pending' | 'processing' | 'conflict'>();
     const pending = new Map<string, Set<number> | 'whole'>();
     for (const id of recentAdoption) result.set(id, 'applied');
@@ -363,26 +448,68 @@ export function useEditor({
           pending.set(entry.id, ordinals);
         }
       }
-    if (locked) for (const id of activeIds) result.set(id, 'processing');
     for (const conflict of conflicts) result.set(conflict.id, 'conflict');
     return { result, pending };
-  }, [recentAdoption, suggestions, locked, activeIds, conflicts]);
+  }, [recentAdoption, suggestions, conflicts]);
+  const statuses = useMemo(() => {
+    const result = new Map(reviewStatuses.result);
+    const processing = new Map<string, Set<number>>();
+    if (locked) {
+      const done = new Set([
+        ...(progress?.batch.entries.map((e) => e.id) ?? []),
+        ...(progress?.unchanged ?? []),
+      ]);
+      for (const id of activeIds)
+        if (!done.has(id) && result.get(id) !== 'conflict') result.set(id, 'processing');
+      for (const { nodeId, ordinal } of activeParagraphs ?? []) {
+        const ordinals = processing.get(nodeId) ?? new Set<number>();
+        ordinals.add(ordinal);
+        processing.set(nodeId, ordinals);
+      }
+    }
+    return { result, pending: reviewStatuses.pending, processing };
+  }, [reviewStatuses, locked, activeScope, progress]);
   const cardSource = useMemo<MapCardSource>(
-    () => ({ value, numbers, language, legacy: profile.legacy, statuses: statuses.result }),
+    () => ({ value, numbers, language, legacy: profile.legacy, statuses: reviewStatuses.result }),
     // The editor reads through its mutable draft ref, including IME and retry windows.
-    [numbers, language, profile.legacy, statuses, draftVersion],
+    [numbers, language, profile.legacy, reviewStatuses, draftVersion],
   );
-  const navigation = useNavigation(snapshot, editorElement, cardSource, displayRoot);
+  const navigation = useNavigation(
+    snapshot,
+    editorElement,
+    cardSource,
+    review.items,
+    structureChange,
+    displayRoot,
+    !!readComposer,
+    sessionId,
+  );
   const { visible, layout } = navigation;
-  const { setSelection, view, setView, zoom, board, center } = navigation;
+  const { view, setView, zoom, board, center } = navigation;
+  function chooseItems(items: SelectionItem[], source: SelectionSource = 'action') {
+    focusRequest.current++;
+    stopDeselect();
+    if (source === 'action' && items.length) setReviewSummary(undefined);
+    const previous = navigation.currentSelection.current.items;
+    const chosen = items.map((i) =>
+      i.scopeKind || i.reviewBatch || source === 'history' || previous.includes(i)
+        ? i
+        : { ...i, scopeKind: scopeKindOf(i), version: snapshot?.token },
+    );
+    navigation.setItems(chosen, source);
+    syncSelection.current?.(navigation.currentSelection.current.items);
+  }
+  function setSelection(ids: string[]) {
+    chooseItems(nodeItems(ids));
+  }
+  useEffect(() => {
+    stopDeselect();
+  }, [view]);
   const selection = useMemo(
-    () => (newHeading ? [newHeading.node.id] : navigation.selection),
+    () =>
+      newHeading && !newHeading.preserveSelection ? [newHeading.node.id] : navigation.selection,
     [newHeading, navigation.selection],
   );
-  const lead = navigation.chapterLead
-    ? snapshot?.root.children.find((n) => n.id === navigation.chapterLead)
-    : undefined;
-  const chapterLead = lead && value(lead, 'body').trim() ? lead.id : undefined;
   const fileKey = documentKey(snapshot);
   const onboarding = useOnboarding(fileKey);
   useEffect(() => {
@@ -392,16 +519,59 @@ export function useEditor({
       setNotice(t('conflictChangedAgain'));
     }
   }, [fileKey, displayRoot, snapshot?.root, newHeading]);
-  const targets = useMemo(
-    () =>
-      aiTargets(
+  const orderedItems = useMemo(() => {
+    const order = new Map(rows.map(({ node }, index) => [node.id, index]));
+    return [...navigation.items].sort(
+      (a, b) =>
+        (order.get(a.nodeId) ?? 0) - (order.get(b.nodeId) ?? 0) ||
+        (a.paragraph ?? 0) - (b.paragraph ?? 0),
+    );
+  }, [rows, navigation.items]);
+  const hasScopedItems = navigation.items.some((i) => i.paragraph !== undefined || i.reviewBatch);
+  const scopeModel = navigation.model;
+  const scopeFor = (items: SelectionItem[]): AiTargets => {
+    const resolved = scopeModel.resolve(items);
+    return {
+      ...resolved,
+      key: instructionSelectionKey(
         fileKey,
-        rows.map(({ node }) => node.id),
-        selection,
-        chapterLead,
+        resolved.cards.map((i) => JSON.stringify([itemKey(i), !!i.readOnly])),
       ),
-    [fileKey, rows, selection, chapterLead],
+    };
+  };
+  const targets = useMemo(
+    () => scopeFor(newHeading && !newHeading.preserveSelection ? [] : navigation.items),
+    [scopeModel, fileKey, navigation.items, newHeading],
   );
+  const chatOnlySelection =
+    !!navigation.items.length &&
+    (targets.conflict || !targets.bodyIds.length || navigation.items.some((i) => i.reviewBatch));
+  function pickScope(id: string, paragraph?: number) {
+    return scopeModel.pick(id, paragraph);
+  }
+  function setSectionScope(item: SelectionItem, whole: boolean) {
+    const items = navigation.currentSelection.current.items;
+    const key = itemKey(item);
+    chooseItems(
+      items.map((i) =>
+        itemKey(i) === key
+          ? {
+              ...(whole
+                ? pickScope(i.nodeId)
+                : { nodeId: i.nodeId, scopeKind: 'node' as const, version: snapshot?.token }),
+              readOnly: i.readOnly,
+              field: i.field,
+            }
+          : i,
+      ),
+    );
+  }
+  function selectSectionBody(id: string) {
+    const item = navigation.currentSelection.current.items.find(
+      (i) => i.nodeId === id && isBranch(i),
+    );
+    if (item) setSectionScope(item, false);
+  }
   const autoTitleIds = useMemo(
     () => (diagnostics === 'import' ? selectedAutoTitles(rows, targets.ids) : []),
     [diagnostics, rows, targets],
@@ -416,7 +586,11 @@ export function useEditor({
     });
   }
   function nodeTargets(id: string) {
-    return aiTargets(fileKey, id !== newHeading?.node.id && numbers.has(id) ? [id] : [], [id]);
+    return scopeFor(
+      id !== newHeading?.node.id && numbers.has(id)
+        ? [{ nodeId: id, scopeKind: 'node', version: snapshot?.token }]
+        : [],
+    );
   }
   const targetNames = useMemo(() => {
     const names = new Map<string, string>();
@@ -471,25 +645,40 @@ export function useEditor({
   useEffect(() => {
     if (aiReviewCount) onboarding.offer('review');
   }, [fileKey, aiReviewCount, onboarding.offer]);
-  const viewRef = useRef(view);
-  viewRef.current = view;
+  useEffect(() => setReviewSummary(undefined), [fileKey]);
+  function enterReview(key = review.current?.key) {
+    if (!key) return;
+    review.select(key);
+    setView('preview');
+    openDrawer('ai-review');
+  }
   function announceSuggestions() {
-    if (viewRef.current !== 'preview') openDrawer('ai-review');
+    setReviewSummary(undefined);
+    setPaperMode('markup');
+    openDrawer('ai-review');
+    setView('preview');
   }
   // One paper activation entry point for pointer, touch and keyboard.
   function activatePaperSuggestion(key: string) {
     const item = review.byKey.get(key);
     if (!item) return;
     review.select(key, false);
-    if (item.reason) openDrawer('ai-review');
-    else if (!locked && !revising.includes(key))
-      setReviewRequest({ key, digest: item.entry.digest });
+    openDrawer('ai-review');
   }
   const wasLocked = useRef(false);
   const priorBatches = useRef(new Set<string>());
   useEffect(() => {
     if (wasLocked.current && !locked) {
       if (aiReviewCount) announceSuggestions();
+      else if (!stoppedGeneration.current && !integrityAlert && snapRef.current)
+        setReviewSummary({
+          adopted: 0,
+          discarded: 0,
+          edited: 0,
+          historyIds: [],
+          token: snapRef.current.token,
+        });
+      stoppedGeneration.current = false;
     }
     wasLocked.current = locked;
   }, [locked, aiReviewCount]);
@@ -498,11 +687,185 @@ export function useEditor({
     setDiagnosticsState(value);
     setMenu(false);
   }
+  /* Typeset style. */
+  function setUiStyle(next: EditorStyle) {
+    if (next !== uiStyle) navigation.captureStyleAnchor();
+    writeUiStyle(next);
+  }
+  useLayoutEffect(() => {
+    if (previousUiStyle.current !== uiStyle) {
+      previousUiStyle.current = uiStyle;
+      navigation.restoreStyleAnchor();
+    }
+  }, [uiStyle]);
+  function captureTitleEdit(
+    input?: HTMLInputElement | HTMLTextAreaElement | null,
+    kind?: SuspendedTitleEdit['kind'],
+    nodeId?: string,
+  ): boolean {
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const el =
+      input ??
+      (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')
+        ? (active as HTMLInputElement | HTMLTextAreaElement)
+        : null);
+    if (!el || (editorElement.current?.contains && !editorElement.current.contains(el))) {
+      return false;
+    }
+    let resolvedKind: SuspendedTitleEdit['kind'] | undefined;
+    let resolvedId: string | undefined;
+    let field: 'title' | 'body' | undefined;
+    if (
+      newHeading &&
+      (!kind || kind === 'newHeading') &&
+      (!nodeId || nodeId === newHeading.node.id) &&
+      (input || el.classList?.contains('mw-title-input'))
+    ) {
+      resolvedKind = 'newHeading';
+      resolvedId = newHeading.node.id;
+    } else if (
+      editing &&
+      (!kind || kind === 'editing') &&
+      (!nodeId || nodeId === editing) &&
+      (input || el.classList?.contains('mw-title-input'))
+    ) {
+      resolvedKind = 'editing';
+      resolvedId = editing;
+    } else if (
+      inlineEdit &&
+      (!kind || kind === 'inline') &&
+      (!nodeId || nodeId === inlineEdit.id) &&
+      el.closest?.('.mw-inline-editor')
+    ) {
+      resolvedKind = 'inline';
+      resolvedId = inlineEdit.id;
+      field = el.tagName === 'TEXTAREA' ? 'body' : 'title';
+    } else {
+      return false;
+    }
+    suspendedEdit.current = {
+      kind: resolvedKind,
+      nodeId: resolvedId,
+      field,
+      selectionStart: el.selectionStart ?? null,
+      selectionEnd: el.selectionEnd ?? null,
+      selectionDirection: el.selectionDirection ?? null,
+      documentId: documentKey(snapRef.current),
+    };
+    clearTimeout(saveTimer.current);
+    return true;
+  }
+  function suspendTitleEditOnBlur(
+    kind: 'editing' | 'newHeading',
+    nodeId: string,
+    event: React.FocusEvent<HTMLInputElement>,
+  ): boolean {
+    if (suspendedEdit.current?.kind === kind && suspendedEdit.current.nodeId === nodeId) {
+      clearTimeout(saveTimer.current);
+      return true;
+    }
+    const next = event.relatedTarget as HTMLElement | null;
+    if (
+      next &&
+      (!editorElement.current?.contains || editorElement.current.contains(next)) &&
+      next.closest?.('.mw-topbar, .mw-settings')
+    ) {
+      return captureTitleEdit(event.currentTarget, kind, nodeId);
+    }
+    return false;
+  }
+  function applyTitleEditRestore(target: SuspendedTitleEdit): boolean {
+    if (target.documentId !== documentKey(snapRef.current)) return false;
+    if (target.kind === 'editing' && editing !== target.nodeId) return false;
+    if (target.kind === 'newHeading' && newHeading?.node.id !== target.nodeId) return false;
+    if (target.kind === 'inline' && inlineEdit?.id !== target.nodeId) return false;
+    const root = editorElement.current;
+    if (!root?.querySelectorAll) return false;
+    let el: HTMLInputElement | HTMLTextAreaElement | null = null;
+    if (target.kind === 'inline') {
+      el = root.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+        target.field === 'body' ? '.mw-inline-editor textarea' : '.mw-inline-editor input',
+      );
+    } else {
+      const inputs = root.querySelectorAll<HTMLInputElement>('.mw-title-input');
+      for (const candidate of inputs) {
+        const host = candidate.closest?.<HTMLElement>('[data-node-id]');
+        if (!host || host.dataset.nodeId === target.nodeId) {
+          el = candidate;
+          break;
+        }
+      }
+    }
+    if (!el) return false;
+    focusWithoutSelecting(el);
+    if (
+      typeof el.setSelectionRange === 'function' &&
+      target.selectionStart !== null &&
+      target.selectionEnd !== null
+    ) {
+      const len = el.value.length;
+      el.setSelectionRange(
+        Math.min(target.selectionStart, len),
+        Math.min(target.selectionEnd, len),
+        target.selectionDirection ?? undefined,
+      );
+    }
+    return true;
+  }
+  function restoreTitleEdit(): boolean {
+    const saved = suspendedEdit.current;
+    if (!saved) return !!pendingCaretRestore.current;
+    suspendedEdit.current = null;
+    pendingCaretRestore.current = saved;
+    return true;
+  }
+  function commitSuspendedTitleEdit() {
+    const saved = suspendedEdit.current;
+    suspendedEdit.current = null;
+    pendingCaretRestore.current = null;
+    if (!saved || saved.documentId !== documentKey(snapRef.current)) return;
+    if (saved.kind === 'editing' && editing === saved.nodeId) {
+      if (composingNodes.current.has(saved.nodeId)) return;
+      const node = rows.find((r) => r.node.id === saved.nodeId)?.node;
+      if (node) {
+        const raw = value(node, 'title');
+        const editable = nodeTitleParts(node, raw, numbers.get(node.id), profile.legacy).editable;
+        if (editable.trim() && raw.length <= 500) setEditing(undefined);
+      }
+      void perform(flush);
+    } else if (saved.kind === 'newHeading' && newHeading?.node.id === saved.nodeId) {
+      void perform(() => finishHeading(headingText.current, 'blur'));
+    }
+  }
+  useLayoutEffect(() => {
+    const pending = pendingCaretRestore.current;
+    if (!pending || drawer || menu) return;
+    pendingCaretRestore.current = null;
+    applyTitleEditRestore(pending);
+  }, [drawer, menu, uiStyle]);
+  const handleSuspendedBoundary = useRef<(event: Event) => void>();
+  handleSuspendedBoundary.current = (event) => {
+    const target = event.target;
+    if (!(target instanceof HTMLElement) || !suspendedEdit.current) return;
+    if (!editorElement.current?.contains(target)) {
+      if (event.type === 'pointerdown' && !drawer && !menu) commitSuspendedTitleEdit();
+      return;
+    }
+    if (target.closest('.mw-topbar, .mw-settings')) return;
+    if (target.closest('.mw-title-input, .mw-inline-editor')) {
+      suspendedEdit.current = null;
+      pendingCaretRestore.current = null;
+      return;
+    }
+    commitSuspendedTitleEdit();
+  };
   function openDrawer(value: typeof drawer) {
     if (drawer === 'paste' && value !== 'paste') {
       setPasteText('');
       setPastePreview(null);
     }
+    if (value && value !== 'settings') commitSuspendedTitleEdit();
+    if (value === null && drawer === 'settings') restoreTitleEdit();
     if (value) {
       setDiagnosticsState(null);
       setSearchOpen(false);
@@ -585,27 +948,45 @@ export function useEditor({
       alive = false;
     };
   }, [drawer, snapshot?.token]);
+  function acceptSuggestions(
+    result: Pick<State, 'suggestions' | 'suggestionToken' | 'queueNotice'>,
+  ) {
+    if (!result.suggestions) return;
+    priorBatches.current = new Set(result.suggestions.map((b) => b.id));
+    knownSuggestions.current = result.suggestionToken;
+    setSuggestions(result.suggestions);
+    setQueueNotice(result.queueNotice ?? null);
+  }
   function accept(s: Snapshot, recovered = false, fromDisk = false) {
     const old = snapRef.current;
     const same = documentKey(old) === documentKey(s);
     if (!fromDisk && old && (!same || old.revision > s.revision)) return;
+    if (same && fromDisk && old?.token !== s.token) navigation.keepReading();
+    if (!fromDisk || !same) navigation.resumeLayout();
     if (same && old?.detection && !s.detection)
       s = { ...s, detection: old.detection, importSummary: old.importSummary };
-    if (old?.token !== s.token || !same) stateEpoch.current++;
+    if (old?.token !== s.token || !same) {
+      stateEpoch.current++;
+      setDeletion(undefined);
+      setMoved(undefined);
+    }
     if (!same || old?.token !== s.token)
       setPasteFeedback((old) => (same && old?.stage === 'section' ? old : undefined));
     if (!same) {
       documentEpoch.current++;
       priorBatches.current = new Set();
       wasLocked.current = false;
-      setSelection([]);
+      stopDeselect();
+      navigation.setSelection([]);
       setEditing(undefined);
+      suspendedEdit.current = null;
+      pendingCaretRestore.current = null;
       adding.current = undefined;
       setNewHeading(undefined);
       setInlineEdit(undefined);
       setPasteText('');
       setPastePreview(null);
-      setActiveIds([]);
+      setActiveScope({ ids: [], mode: '' });
       setRecentAdoption([]);
       anchor.current = undefined;
       treeFocus.current = undefined;
@@ -621,6 +1002,9 @@ export function useEditor({
       } catch {
         setLocalError(t('draftStorageError'));
       }
+      knownProgress.current = undefined;
+      setProgress(undefined);
+      setPreviewSection('');
       knownDrafts.current = undefined;
       setReviewRequest(undefined);
       setReviewDrafts([]);
@@ -640,6 +1024,10 @@ export function useEditor({
       const newlyAdopted =
         same && !recovered && !s.canRedo && s.adoptionId && s.adoptionId !== old?.adoptionId;
       setRecentAdoption(newlyAdopted ? (s.adoptedIds ?? []) : []);
+    }
+    if (s.deletionReviews) {
+      acceptSuggestions(s.deletionReviews);
+      reviewSnapshot.current = s.token;
     }
     snapRef.current = s;
     setSnapshot(s);
@@ -661,6 +1049,7 @@ export function useEditor({
           known: snapRef.current?.token,
           knownSuggestions: knownSuggestions.current,
           knownDrafts: knownDrafts.current,
+          knownProgress: knownProgress.current,
         });
         if (!alive) return;
         if (
@@ -674,8 +1063,21 @@ export function useEditor({
             result.snapshot.revision < snapRef.current!.revision
           )
             setNotice(t('restoredVersion'));
+          if (result.suggestions || result.locked || wasLocked.current) navigation.keepReading();
           if (result.snapshot) accept(result.snapshot, result.alert?.kind === 'restored', true);
-          setFiles(result.files);
+          setFiles((old) =>
+            old.length === result.files.length &&
+            old.every(
+              (file, i) =>
+                file.path === result.files[i].path && file.title === result.files[i].title,
+            )
+              ? old
+              : result.files,
+          );
+          if (result.progress && result.locked) {
+            knownProgress.current = result.progress.stamp;
+            setProgress(result.progress);
+          }
           setLocked(result.locked);
           if (result.reviewDrafts) {
             setReviewDrafts(result.reviewDrafts);
@@ -687,22 +1089,28 @@ export function useEditor({
               ? old
               : revisingKeys,
           );
-          const active = result.scope?.ids ?? [];
-          setActiveIds((old) =>
-            old.length === active.length && old.every((id, i) => id === active[i]) ? old : active,
+          const active = result.scope ?? { ids: [], mode: '', paragraphs: undefined };
+          setActiveScope((old) =>
+            old.mode === active.mode &&
+            old.ids.length === active.ids.length &&
+            old.ids.every((id, i) => id === active.ids[i]) &&
+            JSON.stringify(old.paragraphs ?? []) === JSON.stringify(active.paragraphs ?? [])
+              ? old
+              : active,
           );
           setIntegrityAlert(result.alert ?? null);
           if (result.suggestions) {
+            // A batch can become visible one poll before the model releases its write lock.
+            // During that interval the author chooses whether to open a returned section.
             if (
+              !result.locked &&
               knownSuggestions.current &&
               result.suggestions.some((b) => !priorBatches.current.has(b.id))
             )
               announceSuggestions();
-            priorBatches.current = new Set(result.suggestions.map((b) => b.id));
-            setSuggestions(result.suggestions);
-            setQueueNotice(result.queueNotice ?? null);
-            knownSuggestions.current = result.suggestionToken;
+            acceptSuggestions(result);
           }
+          reviewSnapshot.current = snapRef.current?.token;
           pollHealthRef.current = healthy;
           setPollHealth(healthy);
           setLoaded(true);
@@ -876,10 +1284,57 @@ export function useEditor({
       );
     });
   }
-  function select(
-    id: string,
-    e: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'shiftKey'> & { nativeEvent?: MouseEvent },
-  ) {
+  type SelectionClick = Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'shiftKey'> & {
+    nativeEvent?: MouseEvent;
+    detail?: number;
+  };
+  function selectItem(item: SelectionItem, e: SelectionClick, order: SelectionItem[]) {
+    stopDeselect();
+    const direct = preferChapterHint(e.nativeEvent);
+    if (!direct && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.detail && e.detail > 1) return;
+    const current = navigation.currentSelection.current.items;
+    const clicked = pickScope(item.nodeId, item.paragraph);
+    const owner = current.find(
+      (i) => addressKey(i) !== addressKey(clicked) && scopeModel.covers(i, clicked),
+    );
+    if ((direct || e.ctrlKey || e.metaKey) && !e.shiftKey && owner) {
+      setNotice(t('scopeIncluded').replace('{name}', () => targetName(owner.nodeId)));
+      return current;
+    }
+    const next = clickSelection(
+      current,
+      clicked,
+      anchor.current,
+      e.shiftKey && !direct ? order.map((i) => pickScope(i.nodeId, i.paragraph)) : [],
+      !!(direct || e.ctrlKey || e.metaKey),
+      e.shiftKey && !direct,
+    );
+    if (!e.shiftKey || direct) anchor.current = item;
+    if (!next.length && !direct && !e.ctrlKey && !e.metaKey && e.detail === 1) {
+      // The second click of a native double click must reach the same, still selected, editor.
+      deselectTimer.current = setTimeout(() => {
+        if (currentDocument()) chooseItems([], 'click');
+      }, 500);
+    } else chooseItems(next, e.shiftKey ? 'range' : 'click');
+    if (navigation.hasContent && next.length) onboarding.offer('selection', direct);
+    return next;
+  }
+  function outlineParagraphOrder() {
+    const elements =
+      navigation.outline.current?.querySelectorAll<HTMLElement>('p[data-body-ordinal]');
+    if (elements)
+      return Array.from(elements, (el) => ({
+        nodeId: el.dataset.nodeId!,
+        paragraph: Number(el.dataset.bodyOrdinal),
+      }));
+    return visible.flatMap(({ node }) =>
+      naturalParagraphs(value(node, 'body')).map((p) => ({
+        nodeId: node.id,
+        paragraph: p.ordinal,
+      })),
+    );
+  }
+  function select(id: string, e: SelectionClick) {
     if (id === adding.current?.node.id) return;
     focusRequest.current++;
     if (snapRef.current) treeFocus.current = { documentId: documentKey(snapRef.current), id };
@@ -887,27 +1342,17 @@ export function useEditor({
     if (outlineEditing !== id || e.ctrlKey || e.metaKey || e.shiftKey) setOutlineEditing(undefined);
     const chapter = snapshot && ancestors(snapshot.root, id)[1];
     if (chapter) navigation.setChapter(chapter.id);
-    let next = [id];
-    if (e.shiftKey && anchor.current) {
-      const ids = visible.map((r) => r.node.id);
-      const a = ids.indexOf(anchor.current);
-      const b = ids.indexOf(id);
-      if (a >= 0 && b >= 0) next = ids.slice(Math.min(a, b), Math.max(a, b) + 1);
-    } else if (e.ctrlKey || e.metaKey) {
-      const previous = navigation.selection;
-      next = previous.includes(id) ? previous.filter((entry) => entry !== id) : [...previous, id];
-    }
-    setSelection(next);
-    if (view !== 'preview' && navigation.hasContent && next.length) {
-      const device = (e.nativeEvent as PointerEvent | undefined)?.pointerType;
-      onboarding.offer(
-        'selection',
-        device ? navigation.editorWidth < breakpoints.narrow || device !== 'mouse' : undefined,
-      );
-    }
-    if (!e.shiftKey) anchor.current = id;
-    if (view === 'map' && next.length === 1)
-      requestAnimationFrame(() => navigation.ensure(next[0], true));
+    const next = selectItem(
+      { nodeId: id },
+      e.detail &&
+        !(e.nativeEvent as PointerEvent | undefined)?.pointerType &&
+        treePointer.current?.id === id
+        ? { ...e, nativeEvent: { pointerType: treePointer.current.type } as PointerEvent }
+        : e,
+      e.shiftKey ? visible.map((r) => ({ nodeId: r.node.id })) : [],
+    );
+    if (view === 'map' && e.detail === 0 && next?.length === 1)
+      navigation.ensure(next[0].nodeId, true);
   }
   const preserveFocusSelection = useRef(false);
   function focusWithoutSelecting(element?: HTMLElement | null) {
@@ -930,14 +1375,27 @@ export function useEditor({
           return;
         }
         if (event.button !== 0) return;
-        preserveFocusSelection.current = event.ctrlKey || event.metaKey || event.shiftKey;
-        if (!preserveFocusSelection.current) setSelection([id]);
+        // A click owns pointer selection. Focusing its title first would also select on drags.
+        preserveFocusSelection.current = true;
+      },
+      onMouseDown: (event: React.MouseEvent) => {
+        // Touch sends compatibility mousedown/focus after pointerup.
+        if (event.button === 0) {
+          preserveFocusSelection.current = true;
+          setTimeout(() => {
+            preserveFocusSelection.current = false;
+          }, 0);
+        }
+      },
+      onPointerCancel: () => {
+        preserveFocusSelection.current = false;
       },
       onPointerUp: () => {
         preserveFocusSelection.current = false;
       },
       onFocus: () => {
-        if (selectOnFocus && !preserveFocusSelection.current) setSelection([id]);
+        if (selectOnFocus && !preserveFocusSelection.current)
+          chooseItems([pickScope(id)], 'keyboard');
         preserveFocusSelection.current = false;
       },
       onClick: (event: React.MouseEvent) => event.stopPropagation(),
@@ -945,11 +1403,13 @@ export function useEditor({
   }
   function clearSelection() {
     anchor.current = undefined;
-    setSelection([]);
+    chooseItems([], 'clear');
   }
   function replaceSelection(ids: string[], preferChapter = false) {
-    anchor.current = ids.at(-1);
-    setSelection(ids);
+    chooseItems(
+      ids.map((id) => pickScope(id)),
+      'box',
+    );
     if (ids.length && navigation.hasContent) onboarding.offer('selection', preferChapter);
   }
   function rememberSelection() {
@@ -958,11 +1418,9 @@ export function useEditor({
       const current = snapRef.current;
       if (!current || documentKey(current) !== fileKey) return;
       const valid = new Set(flatten(current.root).map(({ node }) => node.id));
-      anchor.current = previousAnchor && valid.has(previousAnchor) ? previousAnchor : undefined;
-      setSelection(
-        selection.filter((id) => valid.has(id)),
-        chapterLead && valid.has(chapterLead) ? chapterLead : undefined,
-      );
+      anchor.current =
+        previousAnchor && valid.has(previousAnchor.nodeId) ? previousAnchor : undefined;
+      chooseItems(navigation.items.filter((item) => valid.has(item.nodeId)));
     };
   }
   function selectLevel() {
@@ -975,15 +1433,10 @@ export function useEditor({
     let row = rows.find((row) => row.node.id === selection.at(-1));
     while (row && row.depth > 1) row = rows.find((parent) => parent.node.id === row!.parent?.id);
     if (!row) return;
-    const { node, depth } = row;
     if (navigation.hasContent) onboarding.offer('selection');
-    if (!node.children.length) return setSelection([node.id]);
-    const descendants = flatten(node)
-      .slice(1)
-      .map((child) => child.node.id);
-    setSelection(descendants, depth === 1 && value(node, 'body').trim() ? node.id : undefined);
+    chooseItems([pickScope(row.node.id)]);
   }
-  async function add(child: boolean, target = selected, fromPlus = false) {
+  async function add(child: boolean, target = selected, source?: 'plus' | 'menu') {
     const s = snapRef.current;
     if (!s || !target || locked || recoveryRef.current || adding.current || switching.current)
       return;
@@ -994,6 +1447,8 @@ export function useEditor({
       owner: documentKey(s),
       parentId: parent.id,
       afterId: child ? undefined : target.id,
+      preserveSelection:
+        source === 'menu' && (targets.ids.length !== 1 || targets.ids[0] !== target.id),
       node: { id: crypto.randomUUID(), title: '', body: '', children: [], collapsed: false },
     };
     adding.current = next;
@@ -1004,7 +1459,7 @@ export function useEditor({
     openDrawer(null);
     if (view === 'map' && navigation.hideLabels) navigation.readable(target.id);
     navigation.unfold(next.node.id, projectHeading(s.root, next));
-    if (fromPlus) onboarding.offer('plus');
+    if (source === 'plus') onboarding.offer('plus');
   }
   async function finishHeading(text: string, reason: 'enter' | 'blur' | 'escape') {
     const item = newHeading;
@@ -1040,7 +1495,7 @@ export function useEditor({
         setNewHeading(undefined);
         accept(result);
         if (reason === 'enter' && focus === focusRequest.current && !switching.current) {
-          setSelection([id]);
+          if (!item.preserveSelection) setSelection([id]);
           navigation.reveal(id, result.root);
           locateSelection(id);
         }
@@ -1049,26 +1504,59 @@ export function useEditor({
       submittingHeading.current = undefined;
     }
   }
-  async function remove(targets = selection, preserveSelection = false) {
-    const ids = new Set(targets);
-    const top = rows.filter(
-      (r) =>
-        ids.has(r.node.id) &&
-        r.parent &&
-        !rows.some(
-          (p) =>
-            ids.has(p.node.id) &&
-            p.node.id !== r.node.id &&
-            flatten(p.node).some((x) => x.node.id === r.node.id),
-        ),
-    );
-    if (top.length && window.confirm(t('confirmDelete'))) {
-      const removed = top.reduce((sum, row) => sum + flatten(row.node).length, 0);
-      await change(top.map((r) => ({ type: 'delete', id: r.node.id })));
-      if (preserveSelection) locateSelection(top[0].parent!.id);
-      else focusNode(top[0].parent!.id);
-      setNotice(t('deletedCount').replace('{n}', String(removed)));
-    }
+  async function remove(ids = targets.ids) {
+    if (!snapshot || !ids.length || ids.includes(snapshot.root.id) || locked || recoveryRef.current)
+      return;
+    stopDeselect();
+    setDeletion(undefined);
+    const seenReviews =
+      snapshot.token === reviewSnapshot.current ? knownSuggestions.current : undefined;
+    const seenDrafts = knownDrafts.current;
+    const focus = focusRequest.current;
+    const before = {
+      items: navigation.items,
+      anchor: anchor.current,
+    };
+    await operations.current.run(async () => {
+      if (!currentDocument()) return;
+      await flushNow();
+      const s = snapRef.current;
+      if (!s || !currentDocument()) return;
+      const result = await documentRequest<DeletionReceipt & { snapshot: Snapshot }>(
+        'delete-sections',
+        {
+          ids,
+          token: s.token,
+          revision: s.revision,
+          knownSuggestions: snapshot.token === s.token ? seenReviews : undefined,
+          knownDrafts: seenDrafts,
+        },
+      );
+      if (!result || (!currentDocument(s.token) && !currentDocument(result.snapshot.token))) return;
+      const { snapshot: after, ...receipt } = result;
+      knownSuggestions.current = undefined;
+      navigation.rememberDeletion({ group: receipt.group, ...before });
+      accept(after);
+      setDrawer((old) => (old === 'actions' ? null : old));
+      if (focus === focusRequest.current) {
+        keepHistorySelection(after, before);
+        locateSelection(receipt.parentId);
+      }
+      setDeletion({ ...receipt, token: after.token });
+    });
+  }
+  function keepHistorySelection(
+    s: Snapshot,
+    saved: {
+      items: SelectionItem[];
+      anchor?: SelectionItem;
+    },
+  ) {
+    const live = new Set(flatten(s.root).map((r) => r.node.id));
+    const items = saved.items.filter((i) => live.has(i.nodeId));
+    stopDeselect();
+    anchor.current = saved.anchor && live.has(saved.anchor.nodeId) ? saved.anchor : undefined;
+    chooseItems(items, 'history');
   }
   async function history(redo = false, aiOnly = false, expectedToken?: string) {
     return operations.current.run(async () => {
@@ -1083,7 +1571,28 @@ export function useEditor({
         redo,
         aiOnly,
       });
-      if (result && currentDocument()) accept(result);
+      if (!result || (!currentDocument(s.token) && !currentDocument(result.token))) return;
+      const step = redo ? s.redoDeletion : result.redoDeletion;
+      if (step) knownSuggestions.current = undefined;
+      accept(result);
+      if (result.redoneDeletion) setDeletion({ ...result.redoneDeletion, token: result.token });
+      if (step) {
+        const saved = navigation.selectionBeforeDeletion(step.group);
+        if (saved) {
+          const before = new Set(flatten(s.root).map(({ node }) => node.id));
+          keepHistorySelection(result, {
+            ...saved,
+            items: saved.items.map((item) =>
+              before.has(item.nodeId)
+                ? item
+                : { ...item, version: result.token, renewal: undefined, readOnly: true },
+            ),
+          });
+        }
+        const chain = ancestors(redo ? s.root : result.root, step.target);
+        const near = redo ? chain.at(-2) : (chain.find((n) => n.collapsed) ?? chain.at(-1));
+        if (near) locateSelection(near.id, false, result.root);
+      }
     });
   }
   async function ai(
@@ -1093,16 +1602,23 @@ export function useEditor({
       action,
       task,
       depth,
+      confirmed,
     }: {
+      confirmed?: boolean;
       nodeScope?: AiTargets;
       action?: WritingAction;
       task?: string;
       depth?: Expansion;
     } = {},
   ) {
-    if (!currentDocument()) return;
+    if (!currentDocument() || (!nodeScope && chatOnlySelection)) return;
     const scope = nodeScope ?? targets;
-    const ids = actionTargetIds(scope, mode, action);
+    const ids = actionTargetIds(scope, mode);
+    if (scope.conflict || !ids.length || scope.cards.some((i) => i.reviewBatch)) return;
+    if (scope.guard === 'confirm' && !confirmed) {
+      setNotice(t('confirmScope'));
+      return;
+    }
     const author = instructionFor(scope);
     const usesDraft = task === undefined && !(nodeScope && action);
     const text = task ?? (action ? writingInstruction(action, usesDraft ? author : '') : author);
@@ -1112,6 +1628,8 @@ export function useEditor({
       text,
       depth,
       () => currentDocument() && latestTargets.current.key === targets.key,
+      scope.cards,
+      confirmed,
     );
     if (sent && usesDraft && author)
       setInstructionDraft((old) =>
@@ -1124,6 +1642,8 @@ export function useEditor({
     task: string,
     depth = expansion,
     valid: (saved: Snapshot) => boolean = () => true,
+    cards: SelectionItem[] = nodeItems(ids),
+    confirmed = false,
   ) {
     const generation = documentEpoch.current;
     await flush();
@@ -1135,36 +1655,79 @@ export function useEditor({
       return;
     }
     stateEpoch.current++;
-    await call('ai', {
+    const signed = [];
+    for (const item of cards) {
+      const existing = selectionCard.current?.(item);
+      if (existing?.stale) throw Error(t('quoteStale'));
+      const card =
+        existing ??
+        (await issueQuote(
+          item.nodeId,
+          item.readOnly ? 'reference' : 'quote',
+          item.paragraph,
+          undefined,
+          undefined,
+          false,
+          !!item.readOnly,
+          item,
+        ));
+      if (!currentDocument(s.token) || !valid(s)) {
+        setNotice(t('scopeChanged'));
+        return;
+      }
+      signed.push(card.code);
+    }
+    await call('ai-scope', {
       path: s.path,
+      documentId: s.id,
       revision: s.revision,
       token: s.token,
-      ids,
+      cards: signed,
       mode,
       instruction: task,
       expansion: depth,
+      confirmed,
     });
     stateEpoch.current++;
     if (switching.current || !isCurrentGeneration(generation)) return;
+    onAiSubmitted.current?.();
     setLocked(true);
-    setActiveIds(ids);
-    openDrawer('ai-review');
+    setActiveScope({
+      mode,
+      ids,
+      paragraphs:
+        mode === 'polish'
+          ? cards.flatMap((i) =>
+              !i.readOnly && i.paragraph ? [{ nodeId: i.nodeId, ordinal: i.paragraph }] : [],
+            )
+          : undefined,
+    });
+    openDrawer(null);
     return true;
   }
-  function locateSelection(id = selection.at(-1)) {
+  function locateSelection(id = selection.at(-1), includeTarget = false, root?: MindNode) {
     if (!id) return;
     const request = ++focusRequest.current;
-    navigation.locate(id, () => {
-      if (focusRequest.current !== request) return;
-      const node = [
-        ...(editorElement.current?.querySelectorAll<HTMLElement>('[data-node-id]') ?? []),
-      ].find((element) => element.dataset.nodeId === id);
-      focusWithoutSelecting(node?.querySelector<HTMLElement>('.mw-node-title'));
-    });
+    navigation.locate(
+      id,
+      () => {
+        if (focusRequest.current !== request) return;
+        const node = [
+          ...(editorElement.current?.querySelectorAll<HTMLElement>(
+            '.mw-node[data-node-id], .mw-block[data-node-id], .mw-preview article [data-node-id]',
+          ) ?? []),
+        ].find((element) => element.dataset.nodeId === id);
+        focusWithoutSelecting(
+          node?.querySelector<HTMLElement>('.mw-node-title') ?? node ?? editorElement.current,
+        );
+      },
+      includeTarget,
+      root,
+    );
   }
-  function focusNode(id: string) {
+  function focusNode(id: string, includeTarget = false) {
     setSelection([id]);
-    locateSelection(id);
+    locateSelection(id, includeTarget);
   }
   function structureChange(build: (root: MindNode) => Operation[]) {
     const documentId = documentKey(snapRef.current);
@@ -1184,13 +1747,16 @@ export function useEditor({
         );
     });
   }
-  function moveSelected(offset: number, id = selected?.id) {
+  function moveSelected(offset: -1 | 1, ids = targets.ids) {
     return structureChange((root) => {
-      const row = flatten(root).find((row) => row.node.id === id);
-      if (!row?.parent) return [];
-      const index = row.parent.children.indexOf(row.node) + offset;
-      if (index < 0 || index >= row.parent.children.length) return [];
-      return [{ type: 'move', id: row.node.id, parentId: row.parent.id, index }];
+      const block = siblingBlock(flatten(root), ids);
+      if (!block) return [];
+      const { parent, first, last } = block;
+      const neighbor = parent.children[offset < 0 ? first - 1 : last + 1];
+      // Moving the neighbor across the span shifts every selected sibling by one.
+      return neighbor
+        ? [{ type: 'move', id: neighbor.id, parentId: parent.id, index: offset < 0 ? last : first }]
+        : [];
     });
   }
   const sortKey = useRef<(event: KeyboardEvent) => void>();
@@ -1229,11 +1795,11 @@ export function useEditor({
     if (!id) return;
     event.preventDefault();
     event.stopPropagation();
-    if (selection.includes(id))
-      void perform(() => moveSelected(command === 'move-down' ? 1 : -1, id));
+    if (selection.includes(id)) void perform(() => moveSelected(command === 'move-down' ? 1 : -1));
   };
   useEffect(() => {
     const track = (event: Event) => {
+      handleSuspendedBoundary.current?.(event);
       const target = event.target;
       if (!(target instanceof HTMLElement)) return;
       ++focusRequest.current;
@@ -1272,24 +1838,21 @@ export function useEditor({
     );
     return rows.filter((r) => r.node.kind !== 'preamble' && !excluded.has(r.node.id));
   }
-  function moveTo(parentId: string, targets = selection) {
-    const ids = new Set(targets);
+  function moveTo(parentId: string, moving = targets.ids) {
+    const ids = new Set(moving);
     return structureChange((root) => {
       if (ids.has(root.id) || ancestors(root, parentId).some((n) => ids.has(n.id))) return [];
-      return flatten(root)
-        .filter(
-          (row) =>
-            ids.has(row.node.id) &&
-            row.parent &&
-            !ancestors(root, row.parent.id).some((n) => ids.has(n.id)),
-        )
-        .map(({ node }) => ({ type: 'move', id: node.id, parentId }));
+      return selectedRoots(flatten(root), ids).map(({ node }) => ({
+        type: 'move',
+        id: node.id,
+        parentId,
+      }));
     });
   }
   function keydown(e: React.KeyboardEvent) {
     if (composing(e.nativeEvent) || composingNodes.current.size) return;
     const target = e.target as HTMLElement;
-    if (target.closest('.mw-writing-actions,.mw-node-menu')) return;
+    if (target.closest('.mw-flow,.mw-node-menu')) return;
     // The map owns unmodified Space from keydown through keyup, including on a blank surface.
     if (e.key === ' ' && board.current?.contains(target)) return;
     if (e.key === '?' && !target.closest('input,textarea,select,[contenteditable=true]')) {
@@ -1313,12 +1876,17 @@ export function useEditor({
       navigation.center();
       return;
     }
-    const paperHistory =
-      view === 'preview' &&
+    const historyKey =
       (e.ctrlKey || e.metaKey) &&
       /^[zy]$/i.test(e.key) &&
-      !!target.closest('.mw-preview article p[data-paste-after]');
-    const command = nodeCommand(e.nativeEvent, focused || paperHistory, interactive);
+      (target === editorElement.current ||
+        !!target.closest('.mw-notice, .mw-preview article p[data-node-id]')) &&
+      !target.closest('input,textarea,select,[contenteditable=true]');
+    const command = nodeCommand(
+      e.nativeEvent,
+      focused || historyKey || e.key === 'Escape',
+      interactive && !historyKey,
+    );
     if (!command) return;
     e.preventDefault();
     e.stopPropagation();
@@ -1328,12 +1896,18 @@ export function useEditor({
       return;
     }
     if (command === 'escape') {
+      const restoring = (drawer === 'settings' || menu) && !!suspendedEdit.current;
       setMenu(false);
       openDrawer(null);
+      if (drawer === 'ai-review') return;
       setDiagnostics(null);
       setSearchOpen(false);
+      if (restoring) {
+        restoreTitleEdit();
+        return;
+      }
       setEditing(undefined);
-      if (selected) focusNode(selected.id);
+      clearSelection();
       return;
     }
     if (command === 'select-level') {
@@ -1348,13 +1922,20 @@ export function useEditor({
       void perform(() => add(true, snapshot.root));
       return;
     }
-    if (!selected) return;
+    const focusedId = target.closest<HTMLElement>('[data-node-id]')?.dataset?.nodeId;
+    const node = selected ?? rows.find((row) => row.node.id === focusedId)?.node;
+    if (
+      !node ||
+      (!selected && !['previous', 'next', 'parent', 'first-child', 'edit'].includes(command))
+    )
+      return;
     if (view === 'map' && navigation.hideLabels) {
-      navigation.readable(selected.id);
+      navigation.readable(node.id);
+      if (!selected) chooseItems([pickScope(node.id)], 'keyboard');
       return;
     }
-    const index = visible.findIndex((row) => row.node.id === selected.id);
-    const row = rows.find((row) => row.node.id === selected.id);
+    const index = visible.findIndex((row) => row.node.id === node.id);
+    const row = rows.find((row) => row.node.id === node.id);
     if (command === 'previous' || command === 'next') {
       const next = visible[index + (command === 'next' ? 1 : -1)];
       if (next) {
@@ -1371,73 +1952,63 @@ export function useEditor({
       return;
     }
     if (command === 'first-child') {
-      if (selected.children[0]) {
+      if (node.children[0]) {
         onboarding.offer('selection');
-        focusNode(selected.children[0].id);
+        focusNode(node.children[0].id);
       }
       return;
     }
     if (locked) return;
     if ((command === 'child' || command === 'sibling') && !e.repeat)
       void perform(() => add(command === 'child'));
-    if (command === 'edit') setEditing(selected.id);
-    if (command === 'delete') void perform(remove);
+    if (command === 'edit') {
+      if (!selection.includes(node.id)) setSelection([node.id]);
+      setEditing(node.id);
+    }
+    if (command === 'delete' && !e.repeat) void perform(remove);
     if (command === 'move-up' || command === 'move-down')
       void perform(() => moveSelected(command === 'move-up' ? -1 : 1));
   }
-  function dropZone(e: React.DragEvent) {
-    const rect = e.currentTarget.getBoundingClientRect();
-    const across = (e.currentTarget as HTMLElement).dataset.dropAxis === 'x';
-    const fraction = across
-      ? (e.clientX - rect.left) / rect.width
-      : (e.clientY - rect.top) / rect.height;
-    return fraction < 0.25 ? 'before' : fraction > 0.75 ? 'after' : 'inside';
-  }
-  function dragOver(e: React.DragEvent, id: string) {
-    if (!dragId.current || locked) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const zone = dropZone(e);
-    if (drop?.id !== id || drop.zone !== zone) setDrop({ id, zone });
-  }
-  function onDrop(e: React.DragEvent, targetId: string) {
-    e.preventDefault();
-    e.stopPropagation();
-    const source = dragId.current;
-    dragId.current = undefined;
-    const zone = dropZone(e);
-    setDrop(undefined);
-    if (!source || source === targetId || locked) return;
-    const target = rows.find((r) => r.node.id === targetId);
-    if (!target) return;
-    const parent = zone === 'inside' ? target.node : target.parent;
-    if (!parent || parent.kind === 'preamble') return;
-    const siblings = parent.children.filter((n) => n.id !== source);
-    const idx = siblings.findIndex((n) => n.id === targetId);
-    void perform(() =>
-      change([
-        {
-          type: 'move',
-          id: source,
-          parentId: parent.id,
-          index: zone === 'inside' ? siblings.length : idx + (zone === 'after' ? 1 : 0),
-        },
-      ]),
-    );
+  function dropNode(move: Extract<Operation, { type: 'move' }>, token: string) {
+    return operations.current.run(async () => {
+      if (locked || !currentDocument(token)) return;
+      await flushNow();
+      if (!currentDocument(token)) {
+        setNotice(t('scopeChanged'));
+        return;
+      }
+      const s = snapRef.current!;
+      const result = await documentRequest<Snapshot>('change', {
+        revision: s.revision,
+        token,
+        operations: [move],
+      });
+      if (!result || (!currentDocument(token) && !currentDocument(result.token))) return;
+      accept(result);
+      setNotice('');
+      setMoved({ title: numbers.get(move.id)?.title ?? '', token: result.token });
+    });
   }
   useEffect(() => {
     if (!recentAdoption.length) return;
-    const timer = setTimeout(() => setRecentAdoption([]), 3000);
+    const timer = setTimeout(() => {
+      navigation.keepReading();
+      setRecentAdoption([]);
+    }, 3000);
     return () => clearTimeout(timer);
   }, [recentAdoption]);
   function nodeStatus(id: string, part?: number | 'heading') {
     const state = statuses.result.get(id),
-      pending = statuses.pending.get(id);
+      ordinals =
+        state === 'processing'
+          ? statuses.processing.get(id)
+          : state === 'pending'
+            ? statuses.pending.get(id)
+            : undefined;
     if (
-      state === 'pending' &&
       part !== undefined &&
-      pending instanceof Set &&
-      (part === 'heading' || !pending.has(part))
+      ordinals instanceof Set &&
+      (part === 'heading' || !ordinals.has(part))
     )
       return undefined;
     return state;
@@ -1446,6 +2017,8 @@ export function useEditor({
     const state = nodeStatus(id, part);
     return {
       'data-selected': selection.includes(id),
+      'data-scope-covered':
+        targets.byNode.get(id)?.some((i) => isBranch(i) && i.nodeId !== id) || undefined,
       'data-state': state,
       'data-highlight': state === 'applied',
       'data-processing': state === 'processing',
@@ -1454,32 +2027,18 @@ export function useEditor({
   }
   const nodeInteraction = (n: MindNode) => ({
     'data-node-id': n.id,
-    draggable:
-      !locked && n.id !== snapshot?.root.id && editing !== n.id && n.id !== newHeading?.node.id,
+    title: locked ? t('dragLocked') : undefined,
     onClick: (e: React.MouseEvent<HTMLElement>) => {
+      if (!e.shiftKey && window.getSelection?.()?.isCollapsed === false) return;
       if (!e.ctrlKey && !e.metaKey && !e.shiftKey)
-        e.currentTarget
-          ?.querySelector<HTMLElement>('.mw-node-title')
-          ?.focus({ preventScroll: true });
+        focusWithoutSelecting(e.currentTarget?.querySelector<HTMLElement>('.mw-node-title'));
       select(n.id, e);
     },
-    onDragStart: (e: React.DragEvent) => {
-      dragId.current = n.id;
-      e.dataTransfer.setData('text/plain', n.id);
-      e.dataTransfer.effectAllowed = 'move';
-    },
-    onDragEnd: () => {
-      dragId.current = undefined;
-      setDrop(undefined);
-    },
-    onDragOver: (e: React.DragEvent) => dragOver(e, n.id),
-    onDrop: (e: React.DragEvent) => onDrop(e, n.id),
   });
   const nodeProps = (n: MindNode) => ({
     ...nodeInteraction(n),
     'data-collapsed': n.collapsed,
     ...stateProps(n.id, view === 'outline' ? 'heading' : undefined),
-    'data-drop': drop?.id === n.id ? drop.zone : undefined,
   });
   async function reviewExport(format: ExportFormat) {
     setMenu(false);
@@ -1545,6 +2104,19 @@ export function useEditor({
     edit?: SuggestionEdit,
     entireBatch = false,
   ) {
+    return decideSuggestions(adopt, 'suggestion', {
+      batchId,
+      reviewed: entries.map(({ id, digest }) => ({ id, digest })),
+      adopt,
+      edit,
+      entireBatch,
+    });
+  }
+  async function decideBulk(targets: BulkTarget[], adopt: boolean) {
+    if (revising.length) setNotice(t('bulkWaiting'));
+    return decideSuggestions(adopt, 'suggestion-bulk', { targets, adopt });
+  }
+  async function decideSuggestions(adopt: boolean, endpoint: string, payload: object) {
     await operations.current.run(async () => {
       if (!currentDocument()) return;
       await flushNow();
@@ -1555,26 +2127,42 @@ export function useEditor({
         suggestions: ReviewedBatch[];
         suggestionToken?: string;
         queueNotice?: string | null;
-      }>('suggestion', {
-        path: s.path,
-        revision: s.revision,
-        token: s.token,
-        batchId,
-        reviewed: entries.map(({ id, digest }) => ({ id, digest })),
-        adopt,
-        edit,
-        entireBatch,
-      });
+        decision?: BulkResult;
+      }>(endpoint, { path: s.path, revision: s.revision, token: s.token, ...payload });
       if (!currentDocument()) return;
       stateEpoch.current++;
       accept(result.snapshot);
-      knownSuggestions.current = result.suggestionToken;
-      priorBatches.current = new Set(result.suggestions.map((b) => b.id));
-      setQueueNotice(result.queueNotice ?? null);
-      setSuggestions(result.suggestions);
+      acceptSuggestions(result);
+      const count = result.decision?.handled ?? 1;
+      if (count) {
+        const changed = adopt && result.snapshot.token !== s.token && result.snapshot.adoptionId;
+        setReviewSummary((old) => ({
+          adopted: (old?.adopted ?? 0) + (adopt ? count : 0),
+          discarded: (old?.discarded ?? 0) + (adopt ? 0 : count),
+          edited:
+            (old?.edited ?? 0) + ('edit' in payload && payload.edit !== undefined && adopt ? 1 : 0),
+          token: result.snapshot.token,
+          historyIds: [...(old?.historyIds ?? []), ...(changed ? [changed] : [])],
+        }));
+      }
       if (!result.suggestions.length) {
         openDrawer(null);
-        setNotice(t(adopt && result.snapshot.token !== s.token ? 'adopted' : 'discarded'));
+        setNotice('');
+      } else if (result.decision) {
+        const { handled, skipped } = result.decision;
+        const total = skipped.conflict + skipped.hand + skipped.revising;
+        const count = (key: CopyKey, n: number) => t(key).replace('{n}', String(n));
+        setNotice(
+          [
+            count(adopt ? 'bulkAccepted' : 'bulkDiscarded', handled),
+            count('bulkSkipped', total),
+            skipped.conflict && count('skipConflict', skipped.conflict),
+            skipped.hand && count('skipHand', skipped.hand),
+            skipped.revising && count('skipRevising', skipped.revising),
+          ]
+            .filter(Boolean)
+            .join(' · '),
+        );
       }
     });
   }
@@ -2063,12 +2651,28 @@ export function useEditor({
     const node = s && flatten(s.root).find(({ node }) => node.id === nodeId)?.node;
     return node ? naturalParagraphs(node.body)[ordinal - 1]?.text : undefined;
   }
+  async function quoteState(codes: string[]) {
+    const result: import('../../quotes.ts').ResolvedQuote[] = [];
+    // The existing quote-state RPC accepts up to 3,000 codes in one request.
+    for (let i = 0; i < codes.length && currentDocument(); i += 3000) {
+      result.push(
+        ...(await call<import('../../quotes.ts').ResolvedQuote[]>('quote-state', {
+          path: snapshot?.path,
+          codes: codes.slice(i, i + 3000),
+        })),
+      );
+    }
+    return result;
+  }
   async function issueQuote(
     nodeId: string,
     kind: 'quote' | 'reference' | 'review-quote' = 'quote',
     paragraph?: number,
     pin?: RevisionPin,
     original = paragraph === undefined ? undefined : paragraphOriginal(nodeId, paragraph),
+    fresh = false,
+    readOnly = false,
+    item?: SelectionItem,
   ) {
     const valid = () =>
       currentDocument() &&
@@ -2078,17 +2682,34 @@ export function useEditor({
     if (!valid()) throw new Error(t('quoteStale'));
     await flush();
     const s = snapRef.current;
-    if (!s || !valid()) throw new Error(t('quoteStale'));
+    if (!s || !valid() || (item?.version && item.version !== s.token))
+      throw new Error(t('quoteStale'));
     const quote = await call<BlockQuote>(kind, {
       ...pin,
+      ...(fresh && { fresh }),
+      ...(kind === 'review-quote' && readOnly && { readOnly }),
       path: s.path,
       nodeId,
       paragraph,
+      ...(kind !== 'review-quote' && {
+        scopeKind: item?.scopeKind ?? (paragraph ? 'paragraph' : 'node'),
+        anchors: item?.anchors,
+      }),
       scheme: profileFor(s, preferencesRef.current.scheme).scheme,
       token: s.token,
       revision: s.revision,
     });
-    if (!currentDocument(s.token)) throw new Error(t('quoteStale'));
+    if (
+      !currentDocument(s.token) ||
+      quote.nodeId !== nodeId ||
+      quote.paragraph !== paragraph ||
+      isReferenceQuote(quote) !== (kind === 'reference' || (kind === 'review-quote' && readOnly)) ||
+      (item && isBranch(item) && quote.scopeKind !== item.scopeKind) ||
+      (kind !== 'review-quote' &&
+        quote.scopeKind &&
+        quote.scopeKind !== (item?.scopeKind ?? (paragraph ? 'paragraph' : 'node')))
+    )
+      throw new Error(t('quoteStale'));
     return quote;
   }
   async function saveAs() {
@@ -2114,6 +2735,7 @@ export function useEditor({
     else void editorElement.current?.requestFullscreen?.();
   }
   async function cancelAi() {
+    stoppedGeneration.current = true;
     const result = await call<{ locked: boolean }>('cancel');
     setLocked(result.locked);
   }
@@ -2122,6 +2744,9 @@ export function useEditor({
     setLocked(result.locked);
   }
   return {
+    deletion,
+    setDeletion,
+    tabInfo,
     newHeading,
     headingText,
     finishHeading,
@@ -2149,6 +2774,19 @@ export function useEditor({
     review,
     activatePaperSuggestion,
     reviewRequest,
+    enterReview,
+    reviewSummary,
+    setReviewSummary,
+    async undoReview() {
+      let current = snapRef.current;
+      if (reviewSummary?.token !== current?.token) return;
+      for (const id of [...(reviewSummary?.historyIds ?? [])].reverse()) {
+        if (!current || current.undoAdoptionId !== id) break;
+        await history(false, true, current.token);
+        current = snapRef.current;
+      }
+      setReviewSummary(undefined);
+    },
     setReviewRequest,
     reviewDrafts,
     saveReviewDraft,
@@ -2156,6 +2794,7 @@ export function useEditor({
     paperMode,
     setPaperMode,
     decideAi,
+    decideBulk,
     fixHealth,
     pasteText,
     setPasteText,
@@ -2185,7 +2824,17 @@ export function useEditor({
     setOutlineEditing,
     integrityAlert,
     queueNotice,
+    progress,
+    previewSection,
+    previewGeneration(id: string) {
+      if (!locked || !progress?.batch.entries.some((e) => e.id === id)) return;
+      setPreviewSection(id);
+      setView('preview');
+      navigation.reveal(id, undefined, true);
+    },
     activeIds,
+    activeMode: activeScope.mode,
+    activeOrdinals: statuses.processing,
     focusProps,
     focusWithoutSelecting,
     clearSelection,
@@ -2206,11 +2855,28 @@ export function useEditor({
     snapshot,
     files,
     locked,
+    generationStarted,
     busy,
     error,
     setError,
     select,
-    drop,
+    selectItem,
+    outlineParagraphOrder,
+    rememberPointer,
+    orderedItems,
+    hasScopedItems,
+    chatOnlySelection,
+    chooseItems,
+    syncSelection,
+    selectionCard,
+    pickScope,
+    selectSectionBody,
+    setSectionScope,
+    scopeModel,
+    onAiSubmitted,
+    dropNode,
+    moved,
+    setMoved,
     notice,
     setNotice,
     selection,
@@ -2267,6 +2933,7 @@ export function useEditor({
     retryDraft,
     discardDraft,
     issueQuote,
+    quoteState,
     paragraphOriginal,
     currentDocument,
     documentGeneration: renderEpoch,
@@ -2303,6 +2970,13 @@ export function useEditor({
     nodeStatus,
     nodeStatusKey: statuses,
     stateProps,
+    /* Typeset style. */
+    uiStyle,
+    setUiStyle,
+    captureTitleEdit,
+    suspendTitleEditOnBlur,
+    restoreTitleEdit,
+    commitSuspendedTitleEdit,
   };
 }
 export type EditorController = ReturnType<typeof useEditor>;

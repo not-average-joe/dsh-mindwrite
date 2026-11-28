@@ -1,56 +1,98 @@
-import { styleTokens } from '../../style-tokens.ts';
-import { useLayoutEffect, useRef, type RefObject } from 'react';
+import { useLayoutEffect, type RefObject } from 'react';
+import {
+  fadeIn,
+  flip,
+  interpolate,
+  markFlight,
+  reducedMotion,
+  remaining,
+  type Box,
+} from '../motion.ts';
 
-/** FLIP motion for outline reorders; inert exit clones live in a separate presentation layer. */
-export function useListMotion(viewport: RefObject<HTMLDivElement>, revision: unknown) {
-  const layer = useRef<HTMLDivElement>(null);
-  const previous = useRef(new Map<string, { top: number; height: number; clone: HTMLElement }>());
+/** Observe final flow geometry, including native details toggles and local paragraph folds.
+ * Compare port-space boxes, including static centering and intermediate ancestor offsets. */
+export function useListMotion(root: RefObject<HTMLElement>, selector: string, enabled = true) {
   useLayoutEffect(() => {
-    const parent = viewport.current,
-      overlay = layer.current;
-    if (!parent || !overlay) return;
-    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const next = new Map<string, { top: number; height: number; clone: HTMLElement }>();
-    const animations: Animation[] = [];
-    for (const element of parent.querySelectorAll<HTMLElement>('.mw-block[data-node-id]')) {
-      const id = element.dataset.nodeId!,
-        old = previous.current.get(id);
-      const top = element.offsetTop,
-        height = element.offsetHeight;
-      next.set(id, { top, height, clone: element.cloneNode(true) as HTMLElement });
-      if (!reduce && old && old.top !== top && element.dataset.depth !== '1')
-        animations.push(
-          element.animate(
-            [{ transform: `translateY(${old.top - top}px)` }, { transform: 'none' }],
-            { duration: styleTokens.motion.move, easing: 'ease-out' },
-          ),
-        );
-    }
-    if (!reduce)
-      for (const [id, row] of previous.current)
-        if (!next.has(id)) {
-          const clone = row.clone;
-          clone.removeAttribute('data-node-id');
-          clone.setAttribute('aria-hidden', 'true');
-          clone.inert = true;
-          clone.classList.add('mw-node-leaving');
-          Object.assign(clone.style, {
-            position: 'absolute',
-            top: `${row.top}px`,
-            left: 'var(--mw-space-regular)',
-            width: 'calc(100% - var(--mw-space-large))',
-            height: `${row.height}px`,
-            margin: '0',
-          });
-          overlay.append(clone);
+    const port = root.current;
+    if (!port?.ownerDocument || !enabled) return;
+    const previous = new Map<HTMLElement, { first: Box; last: Box; animation?: Animation }>();
+    let scrollLeft = port.scrollLeft,
+      scrollTop = port.scrollTop;
+    function measure(initial = false) {
+      const rows = Array.from(port!.querySelectorAll<HTMLElement>(selector));
+      const seen = new Set(rows);
+      const changed = [];
+      const frame = port!.getBoundingClientRect();
+      for (const el of rows) {
+        const painted = el.getBoundingClientRect();
+        const old = previous.get(el);
+        const left = remaining(old?.animation);
+        const current = old && interpolate(old.first, old.last, left);
+        // The old inverse transform can still be running on the newly laid-out element.
+        // Remove it from this single batched read to find the untransformed destination.
+        const last = {
+          x: painted.x - frame.x - (current && old ? current.x - old.last.x : 0),
+          y: painted.y - frame.y - (current && old ? current.y - old.last.y : 0),
+          w: painted.width * (current?.w && old ? old.last.w / current.w : 1),
+          h: painted.height * (current?.h && old ? old.last.h / current.h : 1),
+        };
+        if (
+          old &&
+          (Object.keys(last) as (keyof Box)[]).every(
+            (k) => Math.abs(old.last[k] - last[k]) < 1 / 32,
+          )
+        )
+          continue;
+        if (initial && old) {
+          old.first = {
+            ...old.first,
+            x: old.first.x + last.x - old.last.x,
+            y: old.first.y + last.y - old.last.y,
+          };
+          old.last = last;
+          continue;
         }
-    previous.current = next;
-    const timer = setTimeout(() => overlay.replaceChildren(), styleTokens.motion.move);
-    return () => {
-      clearTimeout(timer);
-      animations.forEach((animation) => animation.cancel());
-      overlay.replaceChildren();
+        const first = current ?? last;
+        changed.push({ el, old, first, last });
+      }
+      scrollLeft = port!.scrollLeft;
+      scrollTop = port!.scrollTop;
+      for (const [el, state] of previous)
+        if (!seen.has(el)) {
+          state.animation?.cancel();
+          previous.delete(el);
+        }
+      for (const { el, old, first, last } of changed) {
+        old?.animation?.cancel();
+        const animation = old ? markFlight(el, flip(el, first, last)) : undefined;
+        if (!initial && !old && !reducedMotion()) fadeIn(el);
+        previous.set(el, { first, last, animation });
+      }
+    }
+    measure(true);
+    const scrolled = () => {
+      if (scrollLeft !== port.scrollLeft || scrollTop !== port.scrollTop) measure(true);
     };
-  }, [revision]);
-  return layer;
+    port.addEventListener('scroll', scrolled, { passive: true });
+    const observer = new MutationObserver((changes) => {
+      // The map has its own motion controller and cannot reflow the floating footer.
+      // Reading the footer after every card edit would force layout of a large canvas.
+      if (
+        changes.every(({ target }) => target instanceof Element && target.closest('.mw-map-wrap'))
+      )
+        return;
+      measure();
+    });
+    observer.observe(port, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ['open', 'aria-expanded', 'data-collapsed', 'data-mw-style', 'data-wide'],
+    });
+    return () => {
+      port.removeEventListener('scroll', scrolled);
+      observer.disconnect();
+      for (const state of previous.values()) state.animation?.cancel();
+    };
+  }, [root, selector, enabled]);
 }

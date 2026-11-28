@@ -3,11 +3,26 @@ export interface ReadingAnchor {
   paragraph: number;
   line: number;
 }
+export interface OutlineViewportAnchor {
+  anchor: ReadingAnchor;
+  atTop: boolean;
+  fraction: number;
+  gap: number;
+  paragraphIndex?: number;
+}
 type ReadingView = 'map' | 'outline' | 'preview';
 
 function lineHeight(p: HTMLElement) {
+  if (typeof getComputedStyle !== 'function' || !p.offsetHeight) return 0;
   return (
     (parseFloat(getComputedStyle(p).lineHeight) * p.getBoundingClientRect().height) / p.offsetHeight
+  );
+}
+function isStickyHeader(header: HTMLElement | null | undefined) {
+  return (
+    !header ||
+    typeof getComputedStyle !== 'function' ||
+    getComputedStyle(header).position === 'sticky'
   );
 }
 function fragments(port: HTMLElement, anchor: ReadingAnchor) {
@@ -73,21 +88,49 @@ export function firstArticle(port: HTMLElement, view: ReadingView): ReadingAncho
     view === 'outline'
       ? '[data-node-id][data-depth], .mw-paragraphs p[data-node-id]'
       : '[data-node-id][data-depth]';
-  let first: { id: string; body: boolean; top: number; left: number } | undefined;
+  const found = firstOutlineOrMapNode(port, view, selector);
+  if (!found) return;
+  if (view === 'outline') {
+    const ordinal = found.node.dataset.bodyOrdinal ? Number(found.node.dataset.bodyOrdinal) : 0;
+    const rect = found.node.getBoundingClientRect();
+    const clipped = found.visibleTop - rect.top;
+    const lh = clipped > 0 ? lineHeight(found.node) : 0;
+    return {
+      id: found.id,
+      paragraph: ordinal,
+      line: lh > 0 ? clipped / lh : 0,
+    };
+  }
+  return { id: found.id, paragraph: 0, line: 0 };
+}
+
+function firstOutlineOrMapNode(port: HTMLElement, view: ReadingView, selector: string) {
+  const area = port.getBoundingClientRect();
+  let first:
+    | {
+        id: string;
+        body: boolean;
+        top: number;
+        left: number;
+        node: HTMLElement;
+        visibleTop: number;
+      }
+    | undefined;
   for (const node of port.querySelectorAll<HTMLElement>(selector)) {
     const rect = node.getBoundingClientRect();
     if (!intersects(rect, area) || node.closest?.('[aria-hidden="true"], [inert]')) continue;
-    let top = Math.max(rect.top, area.top),
-      body = !!node.dataset.readingBody;
+    let visibleTop = area.top;
+    let body = !!node.dataset.readingBody;
     if (view === 'outline') {
       const section = node.closest?.('.mw-chapter-section');
-      const header = section?.firstElementChild;
+      const header = section?.firstElementChild as HTMLElement | null | undefined;
       if (section && header && section.getBoundingClientRect().top < area.top) {
         if (node === header) body = false;
-        else top = Math.max(top, header.getBoundingClientRect().bottom);
+        else visibleTop = Math.max(visibleTop, header.getBoundingClientRect().bottom);
       }
-      if (top >= rect.bottom || top >= area.bottom) continue;
     }
+    const top = Math.max(rect.top, visibleTop);
+    if (view === 'outline' && (top >= rect.bottom || top >= area.bottom)) continue;
     const left = Math.max(rect.left, area.left);
     if (
       !first ||
@@ -95,10 +138,89 @@ export function firstArticle(port: HTMLElement, view: ReadingView): ReadingAncho
       (body === first.body &&
         (top < first.top || (Math.abs(top - first.top) < 1 && left < first.left)))
     ) {
-      first = { id: node.dataset.nodeId!, body, top, left };
+      first = { id: node.dataset.nodeId!, body, top, left, node, visibleTop };
     }
   }
-  if (first) return { id: first.id, paragraph: 0, line: 0 };
+  return first;
+}
+
+export function captureOutlineAnchor(port: HTMLElement): OutlineViewportAnchor | undefined {
+  const found = firstOutlineOrMapNode(
+    port,
+    'outline',
+    '[data-node-id][data-depth], .mw-paragraphs p[data-node-id]',
+  );
+  if (port.scrollTop <= 1) {
+    return {
+      anchor: { id: found?.id ?? '', paragraph: 0, line: 0 },
+      atTop: true,
+      fraction: 0,
+      gap: 0,
+    };
+  }
+  if (!found) return;
+  const rect = found.node.getBoundingClientRect();
+  const ordinal = found.node.dataset.bodyOrdinal ? Number(found.node.dataset.bodyOrdinal) : 0;
+  let paragraphIndex: number | undefined;
+  if (!ordinal && found.node.tagName === 'P') {
+    const siblings = [
+      ...(found.node.parentElement?.querySelectorAll<HTMLElement>(':scope > p[data-node-id]') ??
+        []),
+    ];
+    const idx = siblings.indexOf(found.node);
+    if (idx >= 0) paragraphIndex = idx + 1;
+  }
+  const clipped = found.visibleTop - rect.top;
+  const lh = clipped > 0 ? lineHeight(found.node) : 0;
+  return {
+    anchor: {
+      id: found.id,
+      paragraph: ordinal,
+      line: lh > 0 ? clipped / lh : 0,
+    },
+    atTop: false,
+    fraction: clipped > 0 && rect.height > 0 ? Math.min(1, clipped / rect.height) : 0,
+    gap: clipped < 0 ? rect.top - found.visibleTop : 0,
+    paragraphIndex,
+  };
+}
+
+export function restoreOutlineAnchor(port: HTMLElement, saved: OutlineViewportAnchor) {
+  if (saved.atTop) return { left: 0, top: 0 };
+  let node: HTMLElement | undefined;
+  if (saved.anchor.paragraph > 0) {
+    node = [...port.querySelectorAll<HTMLElement>('.mw-paragraphs p[data-node-id]')].find(
+      (n) =>
+        n.dataset.nodeId === saved.anchor.id &&
+        Number(n.dataset.bodyOrdinal) === saved.anchor.paragraph,
+    );
+  } else if (saved.paragraphIndex) {
+    const matches = [
+      ...port.querySelectorAll<HTMLElement>('.mw-paragraphs p[data-node-id]'),
+    ].filter((n) => n.dataset.nodeId === saved.anchor.id);
+    node = matches[saved.paragraphIndex - 1];
+  }
+  node ??= [...port.querySelectorAll<HTMLElement>('[data-node-id][data-depth]')].find(
+    (n) => n.dataset.nodeId === saved.anchor.id,
+  );
+  if (!node) return;
+  if (node.dataset.depth === '1') {
+    node = node.closest<HTMLElement>('.mw-chapter-section') ?? node;
+  }
+  const area = port.getBoundingClientRect();
+  const rect = node.getBoundingClientRect();
+  const topInScroll = port.scrollTop + rect.top - area.top;
+  let desiredTop =
+    saved.fraction > 0 ? topInScroll + saved.fraction * rect.height : topInScroll - saved.gap;
+  const section = node.closest?.('.mw-chapter-section') as HTMLElement | null | undefined;
+  const header = section?.querySelector<HTMLElement>(':scope > .mw-block[data-depth="1"]');
+  if (section && header && node !== section && node !== header && isStickyHeader(header)) {
+    const headerHeight = header.offsetHeight ?? 0;
+    const sectionTop = port.scrollTop + section.getBoundingClientRect().top - area.top;
+    if (desiredTop - headerHeight > sectionTop) desiredTop -= headerHeight;
+  }
+  const maxScroll = Math.max(0, port.scrollHeight - port.clientHeight);
+  return { left: 0, top: Math.max(0, Math.min(desiredTop, maxScroll)) };
 }
 
 export function articlePosition(
@@ -109,7 +231,14 @@ export function articlePosition(
 ) {
   const area = port.getBoundingClientRect();
   const selector = view === 'preview' ? 'article p[data-node-id]' : '[data-node-id][data-depth]';
-  let node = [...port.querySelectorAll<HTMLElement>(selector)].find(
+  let node =
+    view === 'outline' && anchor.paragraph > 0
+      ? [...port.querySelectorAll<HTMLElement>('.mw-paragraphs p[data-node-id]')].find(
+          (n) =>
+            n.dataset.nodeId === anchor.id && Number(n.dataset.bodyOrdinal) === anchor.paragraph,
+        )
+      : undefined;
+  node ??= [...port.querySelectorAll<HTMLElement>(selector)].find(
     (n) => n.dataset.nodeId === anchor.id,
   );
   if (!node) return;
@@ -133,11 +262,17 @@ export function articlePosition(
     let lines = anchor.line;
     for (const part of fragments(port, anchor)) {
       node = part;
-      const height = lineHeight(part),
-        count = Math.max(1, Math.round(part.getBoundingClientRect().height / height));
+      const height = lineHeight(part);
+      if (!height) break;
+      const count = Math.max(1, Math.round(part.getBoundingClientRect().height / height));
       offset = Math.min(lines, count - 0.1) * height;
       if (lines < count) break;
       lines -= count;
+    }
+  } else if (view === 'outline' && anchor.line > 0) {
+    const height = lineHeight(node);
+    if (height > 0) {
+      offset = Math.min(anchor.line * height, Math.max(0, node.getBoundingClientRect().height - 1));
     }
   }
   if (view === 'outline' && node.dataset.depth === '1') {
@@ -145,19 +280,23 @@ export function articlePosition(
   }
   const r = node.getBoundingClientRect();
   let inset = 0;
-  if (view === 'outline' && Number(node.dataset.depth) > 1) {
+  const underChapter =
+    view === 'outline' &&
+    (Number(node.dataset.depth) > 1 ||
+      (node.tagName === 'P' && !!node.closest?.('.mw-chapter-section')));
+  if (underChapter) {
     let chapter =
       node.closest?.('.mw-chapter-section')?.querySelector<HTMLElement>(':scope > .mw-block') ??
       (node.previousElementSibling as HTMLElement | null);
     while (chapter && chapter.dataset.depth !== '1')
       chapter = chapter.previousElementSibling as HTMLElement | null;
-    inset = chapter?.offsetHeight ?? 0;
+    inset = isStickyHeader(chapter) ? (chapter?.offsetHeight ?? 0) : 0;
   }
   return {
     // Outline rows animate on entry. Use the final layout position relative to
     // the positioned scrollport and leave room for the selection border.
     top:
-      view === 'outline' && node.offsetParent === port
+      view === 'outline' && node.offsetParent === port && offset === 0
         ? node.offsetTop - inset
         : port.scrollTop + r.top - area.top + offset - inset,
     left: view === 'map' ? port.scrollLeft + r.left - area.left : 0,

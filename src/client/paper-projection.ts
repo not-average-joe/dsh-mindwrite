@@ -96,6 +96,7 @@ export function projectPaper(
   articleTitle: ArticleTitle,
   displayed: Map<string, ReviewPlace[]>,
   mode: PaperMode,
+  includeNotes = false,
 ) {
   const virtual = new Map<string, ReviewPlace>();
   const occupied = new Set(flatten(root).map((r) => r.node.id));
@@ -268,6 +269,23 @@ export function projectPaper(
         });
       }
     };
+    function putNotes() {
+      if (!includeNotes) return;
+      for (const place of places) {
+        const entry = place.item.entry;
+        if (entry.field !== 'note') continue;
+        const p: DocumentParagraph = {
+          id,
+          depth,
+          kind: 'body',
+          indent: false,
+          centered: false,
+          spans: [{ text: entry.after }],
+        };
+        const out = put(p, place, place.item.reason ? 'paperConflict' : undefined);
+        change(out, place, { ...p, spans: [{ text: entry.before }] }, p);
+      }
+    }
     if (tree) {
       for (const p of next) {
         const out = put(p, tree, 'newPaperText');
@@ -275,12 +293,17 @@ export function projectPaper(
           const [prefix, body] = splitAt(p.spans, p.bodyOffset ?? 0);
           out.spans = [...prefix, { text: '【' + numbers.get(id)!.title + '】' }, ...body];
         }
-        out.spans = out.spans.map(({ text, emphasis }) => ({ text, emphasis }));
+        out.spans = out.spans.map(({ text, emphasis }) => ({
+          text,
+          emphasis,
+          ...(includeNotes && mode === 'markup' && { change: 'added' as const }),
+        }));
       }
       continue;
     }
     if (!places.some((p) => p.item.entry.field !== 'note')) {
       next.forEach((p) => put(p));
+      putNotes();
       continue;
     }
     const isHead = (p: DocumentParagraph) => ['title', 'chapter', 'heading'].includes(p.kind);
@@ -332,7 +355,12 @@ export function projectPaper(
         place,
         place?.item.reason ? 'paperConflict' : fresh ? 'newPaperText' : undefined,
       );
-      if (fresh) out.spans = out.spans.map(({ text, emphasis }) => ({ text, emphasis }));
+      if (fresh)
+        out.spans = out.spans.map(({ text, emphasis }) => ({
+          text,
+          emphasis,
+          ...(includeNotes && mode === 'markup' && { change: 'added' as const }),
+        }));
       if (place && !place.item.reason) change(out, place, old, p);
       if (
         (titlePlace &&
@@ -348,6 +376,7 @@ export function projectPaper(
           job.lead = splitAt(job.lead, (p ? out.numberPrefix?.length : out.bodyOffset) ?? 0)[1];
       }
     }
+    putNotes();
     for (const place of places)
       if (place.item.reason && place.item.entry.field !== 'note' && !seen.has(place.item.key))
         put(

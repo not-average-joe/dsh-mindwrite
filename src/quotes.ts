@@ -1,9 +1,11 @@
+import { isBranch, type ScopeItem, type ScopeKind, type scopeModel } from './selection-scope.ts';
 import { reviewRange } from './continuation.ts';
-import type { Suggestion } from './suggestions.ts';
+import type { RevisionPin, Suggestion } from './suggestions.ts';
 import { parser } from '@lezer/markdown';
-import { ancestors } from './client/navigation.ts';
+import { ancestors, scopeNumber } from './client/navigation.ts';
 import { find, type MindNode } from './model.ts';
 import { numberedTitles, titleNumber } from './numbering.ts';
+import { paragraphSelection } from './paragraphs.ts';
 import type { Numbering } from './format.ts';
 import type { profileFor } from './document-profile.ts';
 import type { UserTextRule } from '@deepseek-ai/dsh-client-ui-conversation/client';
@@ -14,22 +16,47 @@ export interface BlockQuote {
   code: string;
   nodeId: string;
   paragraph?: number;
+  scopeKind?: ScopeKind;
+  version?: string;
+  anchors?: string[];
+  memberIds?: string[];
   reviewBatch?: string;
+  reviewPin?: RevisionPin;
   text: string;
   summary: { label: string; body: string; title: string; detail?: string };
 }
 
 export type ResolvedQuote = Pick<
   BlockQuote,
-  'code' | 'nodeId' | 'text' | 'paragraph' | 'reviewBatch'
+  | 'code'
+  | 'nodeId'
+  | 'text'
+  | 'paragraph'
+  | 'reviewBatch'
+  | 'reviewPin'
+  | 'scopeKind'
+  | 'version'
+  | 'anchors'
+  | 'memberIds'
 > & {
-  stale?: true | 'deleted';
+  stale?: true | 'deleted' | 'version';
+  summary?: BlockQuote['summary'];
 };
+
+export function isReferenceQuote(quote: Pick<BlockQuote, 'text' | 'code'>) {
+  return quote.text.endsWith(`〔参考·${quote.code}〕`);
+}
 
 type QuoteProfile =
   boolean | Pick<ReturnType<typeof profileFor>, 'legacy' | 'matchPosition' | 'prefixes'>;
 
-function quoteSummary(root: MindNode, nodeId: string, scheme: Numbering, profile: QuoteProfile) {
+function quoteSummary(
+  root: MindNode,
+  nodeId: string,
+  scheme: Numbering,
+  profile: QuoteProfile,
+  positional = false,
+) {
   const node = find(root, nodeId);
   const legacy = typeof profile === 'boolean' ? profile : profile.legacy;
   const titles = numberedTitles(root, {
@@ -45,7 +72,16 @@ function quoteSummary(root: MindNode, nodeId: string, scheme: Numbering, profile
       ? '文稿'
       : node.kind === 'preamble'
         ? '序言'
-        : entry.prefix.trim() || embedded;
+        : (positional ? scopeNumber(root, titles, nodeId, scheme) : entry.prefix.trim()) ||
+          embedded ||
+          (positional
+            ? entry.path
+                .map(
+                  (ordinal, depth) =>
+                    `第${ordinal}${depth === 0 ? '章' : depth === 1 ? '节' : '项'}`,
+                )
+                .join('')
+            : '');
   const retainSpacing =
     scheme === 'none' &&
     typeof profile === 'object' &&
@@ -83,6 +119,68 @@ export function makeBlockQuote(
   };
 }
 
+export function makeScopeQuote(
+  root: MindNode,
+  item: ScopeItem,
+  code: string,
+  scheme: Numbering,
+  profile: QuoteProfile,
+  model: ReturnType<typeof scopeModel>,
+): BlockQuote {
+  const summary = quoteSummary(root, item.nodeId, scheme, profile, true);
+  const node = model.nodes(item)[0];
+  const stats = model.measure(item);
+  const access = item.readOnly ? '只读' : '可改';
+  const location = item.scopeKind === 'document' ? '整稿' : summary.label || summary.body;
+  const label =
+    access +
+    ' · ' +
+    location +
+    (item.paragraph
+      ? `第${item.paragraph}段`
+      : item.scopeKind === 'node' && node.children.length
+        ? '（仅本节）'
+        : '');
+  const words =
+    stats.words >= 1000 ? Number((stats.words / 1000).toFixed(1)) + 'k' : String(stats.words);
+  const scale = [isBranch(item) && `${stats.sections} 节`, words + ' 字']
+    .filter(Boolean)
+    .join(' · ');
+  const firstSentence =
+    item.paragraph &&
+    paragraphSelection(node.body, [item.paragraph])
+      .trim()
+      .match(/^[^。！？.!?]*[。！？.!?]?/u)?.[0];
+  const excerpt = firstSentence && Array.from(firstSentence);
+  const preview = excerpt
+    ? '「' + excerpt.slice(0, 36).join('') + (excerpt.length > 36 ? '…' : '') + '」'
+    : summary.body;
+  return {
+    code,
+    nodeId: item.nodeId,
+    scopeKind: item.scopeKind,
+    version: item.version,
+    ...(isBranch(item) && { memberIds: model.nodes(item).map((n) => n.id) }),
+    ...(item.anchors && { anchors: item.anchors }),
+    ...(item.paragraph && { paragraph: item.paragraph }),
+    text: `${label} · ${scale}${summary.body && summary.body !== location ? ' · ' + summary.body : ''}〔${item.readOnly ? '参考' : '导图'}·${code}〕`,
+    summary: {
+      label,
+      body: (excerpt ? [preview, scale] : [scale, preview]).filter(Boolean).join(' · '),
+      title: summary.title,
+      detail: [
+        label,
+        item.readOnly ? '仅供参考' : '仅改正文，采用后写入',
+        summary.detail !== summary.body && summary.detail,
+        item.paragraph && summary.body,
+        stats.folded && `${stats.folded} 节已折叠`,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+    },
+  };
+}
+
 export function makeReviewQuote(
   root: MindNode,
   entry: Suggestion,
@@ -90,9 +188,20 @@ export function makeReviewQuote(
   code: string,
   scheme: Numbering,
   profile: QuoteProfile,
+  readOnly = false,
 ): BlockQuote {
   const summary = quoteSummary(root, entry.id, scheme, profile);
   summary.body = [summary.body, reviewRange(entry), '待审稿'].filter(Boolean).join(' · ');
+  summary.label =
+    (readOnly ? '只读待审' : '续改待审') + ' · ' + (summary.label || summary.body.split(' · ')[0]);
+  if (readOnly)
+    return {
+      nodeId: entry.id,
+      code,
+      summary,
+      text: `${summary.label} ${summary.body} · 仅作参考〔参考·${code}〕`,
+      reviewBatch: batchId,
+    };
   const heading = [summary.label, summary.body].filter(Boolean).join(' ');
   return {
     code,
@@ -113,10 +222,16 @@ export function makeReference(
 ): BlockQuote {
   const summary = quoteSummary(root, nodeId, scheme, legacy);
   if (paragraph !== undefined) summary.body += ` · 第${paragraph}段`;
+  return {
+    ...referenceCard(nodeId, marker, summary),
+    ...(paragraph !== undefined && { paragraph }),
+  };
+}
+
+function referenceCard(nodeId: string, marker: string, summary: BlockQuote['summary']): BlockQuote {
   const label = ('? ' + summary.label).trimEnd();
   return {
     code: marker,
-    ...(paragraph !== undefined && { paragraph }),
     nodeId,
     summary: { ...summary, label, body: summary.body + ' · 仅作参考' },
     text: `${label} · 仅作参考 ${summary.body}〔参考·${marker}〕`,
@@ -138,7 +253,8 @@ export const sentQuoteRule: UserTextRule<'mindwrite-quote'> = {
     for (const { raw, start, canonical, reference } of quoteLines(text)) {
       if (start < from || !canonical) continue;
       let display = canonical.slice(0, canonical.lastIndexOf('〔')).trimEnd();
-      if (reference) display = display.replace(' · 仅作参考 ', ' ') + ' · 仅作参考';
+      if (reference && display.startsWith('? '))
+        display = display.replace(' · 仅作参考 ', ' ') + ' · 仅作参考';
       return {
         id: 'mindwrite-quote',
         start,
@@ -192,7 +308,7 @@ export function* quoteLines(text: string, blockBoundaries: readonly number[] = [
       const raw = parts[i];
       let match = /^> ([^\s〔〕][^〔〕]*〔导图·([A-Z2-9]{8}|[a-f0-9]{32})〕)$/u.exec(raw.trim());
       match ??= /^> ([^\s〔〕][^〔〕]* · 待审稿〔待审·([a-f0-9]{32})〕)$/u.exec(raw.trim());
-      let ref = /^> (\? [^〔〕]*〔参考·([a-f0-9]{24})〕)$/u.exec(raw.trim());
+      let ref = /^> ((?:\? |只读(?:待审)? · )[^〔〕]*〔参考·([a-f0-9]{24})〕)$/u.exec(raw.trim());
       if ((match || ref) && fences[fence]) {
         const marker = offset + raw.lastIndexOf('〔');
         while (fences[fence] && fences[fence].to <= marker) fence++;

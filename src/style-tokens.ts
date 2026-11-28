@@ -46,7 +46,33 @@ const host = (name: string, fallback: string) => `var(--dsw-${name}, ${fallback}
 const tuned = (name: string, fallback: string, share: number) =>
   `color-mix(in srgb, ${host(name, fallback)} ${share}%, ${fallback})`;
 
+/* Selection scope, shared by the soft and typeset palettes. */
+const scopeColors = {
+  'mw-diff-delete': role('#A82820', '#F2A09B'),
+  'mw-diff-delete-bg': role('rgba(217,60,52,.10)', 'rgba(229,100,100,.14)'),
+  'mw-diff-insert': role('#1C43AE', '#AAC9FF'),
+  'mw-diff-insert-bg': role('rgba(38,85,209,.10)', 'rgba(115,165,255,.15)'),
+  'mw-writing-glint': role(
+    'linear-gradient(90deg, transparent, var(--status-pending-bar), transparent)',
+  ),
+  'mw-covered-bg': role(
+    'color-mix(in srgb, var(--mw-brand) 13%, var(--mw-card))',
+    'color-mix(in srgb, var(--mw-brand) 21%, var(--mw-card))',
+  ),
+  'mw-covered-halo': role(
+    'color-mix(in srgb, var(--mw-sel-bg) 88%, transparent)',
+    'color-mix(in srgb, var(--mw-brand) 8%, transparent)',
+  ),
+  'mw-covered-rail': role('color-mix(in srgb, var(--mw-brand) 56%, var(--mw-card))'),
+  'mw-readonly-bg': role('#D8DFE6', '#34383E'),
+  'mw-readonly-border': role('#757D86', '#9CA1A8'),
+  'mw-readonly-chip': role('#C2CCD6', '#484D54'),
+  'mw-scroll-fade': role(
+    'linear-gradient(to right, black calc(100% - var(--mw-space-large)), transparent)',
+  ),
+};
 const softColors = {
+  ...scopeColors,
   'mw-surface': role(host('alias-bg-base', '#FFFFFF'), tuned('alias-bg-base', '#1C1D21', 20)),
   'mw-canvas': role(
     tuned('alias-bg-module-platform', '#F7F8FA', 20),
@@ -71,6 +97,8 @@ const softColors = {
     host('alias-border-l2', 'rgba(255,255,255,.08)'),
   ),
   'mw-border-input': role('#7C8798', '#8C96A6'),
+  /* Border for selectable controls. */
+  'mw-border-choice': role('#8992A0', '#717988'),
   'mw-hover': role(
     host('alias-interactive-bg-hover', 'rgba(38,49,72,.06)'),
     host('alias-interactive-bg-hover', 'rgba(255,255,255,.08)'),
@@ -176,7 +204,7 @@ const softStyle = {
     drawer: role('none'),
   },
   type,
-  radius: { main: 6, small: 6, button: 8, card: 10, panel: 12, pill: 999 },
+  radius: { flow: 20, main: 6, small: 6, button: 8, card: 10, panel: 12, pill: 999 },
   controlSize: {
     writingMenu: 368,
     menuRow: 30,
@@ -184,6 +212,8 @@ const softStyle = {
     promptMax: 120,
     outlineColumn: 960,
     dotPitch: 20,
+    /* Fullscreen writing panel. */
+    dockPanel: 780,
   },
   manuscript: {
     widths: [216, 226, 316],
@@ -198,9 +228,171 @@ const softStyle = {
   controlInset: { floatInset: 14, trackInset: 2 },
 } as const;
 
+/* Typeset style. */
+const typesetColors = {
+  ...scopeColors,
+  'mw-surface': role('#FAF9F6', '#161617'),
+  'mw-canvas': role('#FAF9F6', '#161617'),
+  'mw-desk': role('#F2F0EA', '#121213'),
+  'mw-card': role(host('alias-bg-layer-1', '#FFFFFF'), tuned('alias-bg-layer-1', '#1E1E21', 25)),
+  'mw-outline-fade': role('linear-gradient(to bottom, transparent, var(--mw-canvas))'),
+  'mw-card-root': role('#FAF9F6', '#161617'),
+  'mw-capsule': role('#EFECE6', '#262629'),
+  'mw-capsule-hover': role('#E6E2DA', '#2F2F33'),
+  'mw-dot': role('#FAF9F6', '#161617'),
+  'mw-dot-pattern': role('none'),
+  'mw-track': role('#EFECE6', '#262629'),
+  'mw-thumb': role(
+    host('alias-bg-layer-1', '#FFFFFF'),
+    tuned('alias-button-elevated-fill', '#323236', 15),
+  ),
+  'mw-popover': role(host('alias-bg-layer-2', '#FFFFFF'), tuned('alias-bg-layer-2', '#232326', 25)),
+  'mw-card-ring': role(
+    host('alias-border-l2', 'rgba(28,27,25,.09)'),
+    host('alias-border-l2', 'rgba(255,255,255,.09)'),
+  ),
+  'mw-border-input': role('#7D7A72', '#8D8B85'),
+  'mw-border-choice': role('#939088', '#74726D'),
+  'mw-hover': role(
+    host('alias-interactive-bg-hover', 'rgba(28,27,25,.05)'),
+    host('alias-interactive-bg-hover', 'rgba(255,255,255,.07)'),
+  ),
+  'mw-fg': role(host('alias-label-primary', '#1C1B19'), host('alias-label-primary', '#F0EFEA')),
+  'mw-fg-secondary': role(
+    tuned('alias-label-secondary', '#57554F', 30),
+    tuned('alias-label-secondary', '#ABA8A1', 30),
+  ),
+  'mw-fg-muted': role('#625F58', '#A3A098'),
+  'mw-brand': role('#254C82', '#7CA8EB'),
+  'mw-brand-btn': role(
+    host('alias-button-primary-fill', '#1C1B19'),
+    host('alias-button-primary-fill', '#ECEBE6'),
+  ),
+  'mw-brand-btn-fg': role(
+    host('alias-label-primary-foreground', '#FFFFFF'),
+    host('alias-label-primary-foreground', '#161617'),
+  ),
+  'mw-sel-bg': role('#EBF1FA', '#1C293E'),
+  'mw-sel-ring': role(alias('mw-brand')),
+  'mw-marquee-fill': role('color-mix(in srgb, var(--mw-brand) 8%, transparent)'),
+  'mw-edge': role('#8B877E', '#73716B'),
+  'mw-edge-active': role(alias('mw-brand')),
+  'mw-check-ink': role(host('alias-label-on-color', '#FFFFFF'), alias('mw-canvas')),
+  'mw-pencil-bg': role('color-mix(in srgb, var(--mw-brand) 14%, var(--mw-sel-bg))'),
+  'mw-pending-current': role('#522202', '#FFFAEE'),
+  'mw-revision-insert': role('#FBEACB', '#45351F'),
+  'mw-tooltip-bg': role(host('alias-tooltip-bg', '#2C2C2E'), host('alias-tooltip-bg', '#43454A')),
+  'mw-tooltip-fg': role(host('alias-tooltip-label', '#FFFFFF')),
+  'bg-surface': role(alias('mw-surface')),
+  'bg-canvas': role(alias('mw-canvas')),
+  'bg-sticky': role(alias('mw-track')),
+  'bg-card': role(alias('mw-card')),
+  'bg-para': role('#FAF9F6', '#1A1A1D'),
+  'bg-popover': role(alias('mw-popover')),
+  'bg-paper': role('#FFFFFF', '#1C1C1E'),
+  'bg-hover': role(alias('mw-hover')),
+  'bg-selected': role(alias('mw-sel-bg')),
+  'border-subtle': role(alias('mw-card-ring')),
+  'border-card': role('#D8D4CC', '#35353A'),
+  'border-paper': role('#E2DFD7', '#2E2E33'),
+  'border-strong': role('#B5B1A8', '#4E4E55'),
+  'border-selected': role(alias('mw-sel-ring')),
+  'border-control': role(alias('mw-border-input')),
+  'bg-tree-selection': role(alias('mw-sel-bg')),
+  'text-primary': role(alias('mw-fg')),
+  'text-secondary': role(alias('mw-fg-secondary')),
+  'text-disabled': role(alias('mw-fg-muted')),
+  'brand-fg': role(alias('mw-brand')),
+  'brand-btn-bg': role(alias('mw-brand-btn')),
+  'brand-btn-fg': role(alias('mw-brand-btn-fg')),
+  overlay: role(
+    host('alias-bg-mask-1', 'rgba(28,27,25,.24)'),
+    host('alias-bg-mask-1', 'rgba(0,0,0,.5)'),
+  ),
+  'status-pending-bar': role('#C86A08', '#D97706'),
+  'status-pending-text': role('#8E4404', '#F5B041'),
+  'status-pending-bg': role('#FBF4E6', '#251F15'),
+  'status-conflict-bar': role('#C8332B', '#EF4444'),
+  'status-conflict-text': role('#B42318', '#F88379'),
+  'status-conflict-bg': role('#FDF2F1', '#28191A'),
+  'status-adopted-bar': role('#2F855A', '#3B8764'),
+  'status-adopted-text': role('#1B6642', '#68C797'),
+  'status-adopted-bg': role('#EFF8F3', '#16241E'),
+  'rev-del-text': role(alias('text-secondary')),
+  'rev-ins-text': role(alias('brand-fg')),
+  'rev-key-text': role('#5C2D04', '#FDECC8'),
+  'rev-key-bg': role('#FDECC8', '#5C3409'),
+  'warn-text': role(alias('status-pending-text')),
+  'warn-bg': role(alias('status-pending-bg')),
+  'error-text': role(alias('status-conflict-text')),
+  'error-border': role(alias('status-conflict-bar')),
+  'danger-text': role(alias('status-conflict-text')),
+  'success-text': role(alias('status-adopted-text')),
+  'map-line': role(alias('mw-edge')),
+} as const;
+
+const typesetStyle = {
+  colors: typesetColors,
+  shadow: {
+    card: role('none'),
+    paper: role(
+      '0 2px 12px rgba(28,27,25,.05), 0 0 0 1px var(--mw-card-ring)',
+      '0 2px 12px rgba(0,0,0,.32), 0 0 0 1px var(--mw-card-ring)',
+    ),
+    node: role('none'),
+    root: role('none'),
+    selected: role('none'),
+    pop: role(
+      '0 10px 30px rgba(28,27,25,.10), 0 1px 3px rgba(28,27,25,.06), 0 0 0 1px var(--mw-card-ring)',
+      'inset 0 1px 0 var(--mw-card-ring), 0 10px 30px rgba(0,0,0,.42), 0 1px 3px rgba(0,0,0,.24), 0 0 0 1px var(--mw-card-ring)',
+    ),
+    floating: role(
+      '0 4px 16px rgba(28,27,25,.07), 0 0 0 1px var(--mw-card-ring)',
+      'inset 0 1px 0 var(--mw-card-ring), 0 4px 16px rgba(0,0,0,.34), 0 0 0 1px var(--mw-card-ring)',
+    ),
+    thumb: role('0 1px 2px rgba(28,27,25,.08)', '0 1px 2px rgba(0,0,0,.28)'),
+    drawer: role('none'),
+  },
+  type: {
+    aux: { size: 12, line: 18 },
+    body: { size: 13, line: 21 },
+    chapter: { size: 15, line: 23 },
+    doc: { size: 17, line: 26, narrow: 14 },
+    root: { size: 20, line: 28 },
+  },
+  radius: { flow: 20, main: 6, small: 6, button: 6, card: 14, panel: 10, pill: 999 },
+  controlSize: {
+    writingMenu: 368,
+    menuRow: 30,
+    cornerReserve: 176,
+    promptMax: 120,
+    outlineColumn: 720,
+    dotPitch: 20,
+    /* Fullscreen writing panel. */
+    dockPanel: 720,
+  },
+  manuscript: {
+    widths: [216, 226, 316],
+    columnGap: 52,
+    curveTension: 0.52,
+    corner: 6,
+    portRadius: 1,
+    checkSize: 18,
+    ordinalSize: 11,
+    chapterSize: 15,
+    stroke: 1,
+  },
+  controlInset: { floatInset: 14, trackInset: 2 },
+} as const;
+
 const editorStyles = {
   soft: softStyle,
+  /* Typeset style. */
+  typeset: typesetStyle,
 };
+
+export type EditorStyle = keyof typeof editorStyles;
+export const editorStyleNames = Object.keys(editorStyles) as EditorStyle[];
 
 export const styleTokens = {
   ...softStyle,
@@ -220,6 +412,7 @@ export const styleTokens = {
   // Hairline and optical offsets are independent of the spacing grid.
   detail: {
     hairline: 1,
+    scopeDash: 1.5,
     focus: 2,
     bar: 3,
     hoverOffset: 5,
@@ -227,9 +420,20 @@ export const styleTokens = {
     summaryGap: 10,
     panelInset: 10,
   },
-  icon: { size: 16, stroke: 1.5 },
-  motion: { move: 180, fade: 110, handles: 150, spin: 1000, progress: 1500, initialOpacity: 0.55 },
-  opacity: { mutedAction: 0.62 },
+  icon: { size: 16, stroke: 1.5, dot: 1.25, ellipsisDot: 1.65 },
+  motion: {
+    move: 180,
+    fade: 150,
+    spin: 1000,
+    panel: 200,
+    badge: 220,
+    sweep: 1600,
+    breathe: 1400,
+    flowEase: 'cubic-bezier(0.22, 1, 0.36, 1)',
+    sweepEase: 'cubic-bezier(0.4, 0, 0.2, 1)',
+    easing: 'ease-out',
+  },
+  opacity: { mutedAction: 0.62, shimmer: 0.4, nodeSweep: 0.45, liveDot: 0.35 },
   size: {
     iconSmall: 12,
     fold: 20,
@@ -271,6 +475,9 @@ export const styleTokens = {
     documentDrawer: 420,
     readingColumn: 480,
     editorFallback: 620,
+    /* Fullscreen writing panel. */
+    footerSlot: 56,
+    dockMinHeight: 560,
   },
   zoom: {
     actual: 1,
@@ -334,7 +541,6 @@ export const styleTokens = {
       rootGap: 64,
       chapterGap: space.section,
       rowGap: space.section,
-      ringClearance: space.regular,
       bend: space.large,
     },
     directory: {
@@ -371,9 +577,10 @@ export function compileStyle(source: string): string {
     ...px('mw-size', t.size),
     ...values('mw-weight', t.weight),
     ...values('mw-opacity', t.opacity),
-    ...Object.entries(t.motion)
-      .filter(([name]) => name !== 'initialOpacity')
-      .map(([name, ms]) => `  --mw-motion-${name}: ${ms}ms;`),
+    ...Object.entries(t.motion).map(
+      ([name, value]) =>
+        `  --mw-motion-${name}: ${typeof value === 'number' ? value + 'ms' : value};`,
+    ),
     ...values('mw-leading', t.leading),
     ...values('mw-relative', t.relative),
     ...values('mw-font', t.font),
@@ -417,6 +624,10 @@ export function compileStyle(source: string): string {
         ...px('mw-ordinal', { size: visual.manuscript.ordinalSize }),
         ...px('mw-map-chapter', { size: visual.manuscript.chapterSize }),
         ...px('mw-map-check', { size: visual.manuscript.checkSize }),
+        ...px('mw-map-port', { radius: visual.manuscript.portRadius }),
+        ...('stroke' in visual.manuscript
+          ? [`  --mw-map-stroke: ${visual.manuscript.stroke};`]
+          : []),
       );
     }
     return `${name === 'dark' ? 'body[data-ds-dark-theme] ' : ''}.mw-app[data-mw-style="${style}"] {\n${declarations.join('\n')}\n}\n`;
@@ -436,6 +647,12 @@ export function compileStyle(source: string): string {
     `.mw-app {\n${shared.join('\n')}\n}\n` +
     (Object.keys(editorStyles) as (keyof typeof editorStyles)[])
       .map((style) => theme(style, 'light') + theme(style, 'dark'))
+      .join('') +
+    `.mw-input-dock {\n${shared.join('\n')}\n}\n` +
+    (Object.keys(editorStyles) as (keyof typeof editorStyles)[])
+      .map((style) =>
+        (theme(style, 'light') + theme(style, 'dark')).replaceAll('.mw-app[', '.mw-input-dock['),
+      )
       .join('') +
     chat(false) +
     chat(true) +

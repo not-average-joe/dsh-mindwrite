@@ -1,10 +1,12 @@
-import { breakpoints } from '../../style-tokens.ts';
 import React, { useEffect, useRef } from 'react';
 import { modifierKey } from '../keyboard.ts';
 import { Icon } from './Icon.tsx';
 import type { WithEditor } from './toolbar.tsx';
 
-export function OnboardingHint({ editor: c }: WithEditor) {
+export function OnboardingHint({
+  editor: c,
+  inDetails = false,
+}: WithEditor & { inDetails?: boolean }) {
   const { hint, shown, dismiss } = c.onboarding;
   const ref = useRef<HTMLDivElement>(null);
   const relevant =
@@ -13,12 +15,17 @@ export function OnboardingHint({ editor: c }: WithEditor) {
       : hint === 'plus'
         ? !!c.newHeading
         : hint === 'selection'
-          ? c.view !== 'preview' && !!c.targets.ids.length
-          : hint === 'blankDrag' && c.view === 'map';
-  const show = relevant && c.drawer !== 'help' && !c.creating;
+          ? !!c.navigation.items.length
+          : (hint === 'blankDrag' || hint === 'blankDragMouse086') && c.view === 'map';
+  const show =
+    inDetails === (hint === 'selection') &&
+    relevant &&
+    c.drawer !== 'help' &&
+    c.drawer !== 'ai-review' &&
+    !c.creating;
   useEffect(() => {
-    if (hint && !relevant) dismiss();
-  }, [hint, relevant, dismiss]);
+    if (hint && !inDetails && !relevant) dismiss();
+  }, [hint, inDetails, relevant, dismiss]);
   useEffect(() => {
     const el = ref.current;
     if (!show || !el) return;
@@ -37,11 +44,8 @@ export function OnboardingHint({ editor: c }: WithEditor) {
       document.removeEventListener('visibilitychange', check);
     };
   }, [show, hint, shown]);
-  // Keep the workspace's sibling order stable when the first hint appears beside a long map.
-  if (!hint || !show) return <div hidden />;
-  const chapterPicker =
-    c.onboarding.preferChapter ??
-    (c.navigation.editorWidth < breakpoints.narrow || matchMedia('(pointer: coarse)').matches);
+  if (!hint || !show) return null;
+  const chapterPicker = c.onboarding.preferChapter ?? matchMedia('(pointer: coarse)').matches;
   const label =
     hint === 'selection'
       ? chapterPicker
@@ -55,7 +59,11 @@ export function OnboardingHint({ editor: c }: WithEditor) {
             ? 'hintBlankDragTouch'
             : 'hintBlankDrag';
   return (
-    <div className="mw-onboarding" data-hint={hint} ref={ref}>
+    <div
+      className="mw-onboarding"
+      data-hint={hint === 'blankDragMouse086' ? 'blankDrag' : hint}
+      ref={ref}
+    >
       <span role="status">{c.t(label).replace('{mod}', modifierKey())}</span>
       {hint === 'review' && c.view !== 'preview' && (
         <button

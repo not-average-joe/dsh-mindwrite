@@ -1,30 +1,8 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { checkParagraphChange, naturalParagraphs } from '../paragraphs.ts';
+import { conflictReason } from '../suggestions.ts';
+export { conflictReason } from '../suggestions.ts';
 import type { MindNode } from '../model.ts';
 import type { ReviewedBatch, ReviewedSuggestion } from '../suggestions.ts';
-
-export function conflictReason(entry: ReviewedSuggestion, current?: MindNode) {
-  if (entry.field === 'body' && entry.paragraphs) {
-    try {
-      checkParagraphChange(entry.before, entry.after, entry.paragraphs);
-    } catch {
-      return 'invalidReviewRange';
-    }
-    if (current && entry.before !== current.body) {
-      const count = naturalParagraphs(current.body).length;
-      if (entry.paragraphs.some((n) => n > count)) return 'missingReviewParagraph';
-    }
-  }
-  if (!current) return 'missingNode';
-  if (entry.field === 'children') {
-    return current.children.length !== entry.originalIds.length ||
-      current.children.some((n, i) => n.id !== entry.originalIds[i]) ||
-      entry.additions.some((a) => a.beforeId && !entry.originalIds.includes(a.beforeId))
-      ? 'changedChildren'
-      : undefined;
-  }
-  return (current[entry.field] ?? '') !== entry.before ? 'changedField' : undefined;
-}
 
 export interface ReviewItem {
   key: string;

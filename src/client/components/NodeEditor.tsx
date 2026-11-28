@@ -18,7 +18,7 @@ export function AddNodeButton({ editor: c, node, child }: Props & { child: boole
       disabled={c.locked || c.busy || !!c.recovery}
       onClick={(e) => {
         e.stopPropagation();
-        void c.perform(() => c.add(child, node, true));
+        void c.perform(() => c.add(child, node, 'plus'));
       }}
     >
       <Icon name="plus" />
@@ -34,11 +34,8 @@ export function NewHeadingInput({ editor: c, node }: Props) {
     const el = input.current;
     if (!el) return;
     el.focus({ preventScroll: true });
-    const frame = requestAnimationFrame(() => {
-      if (c.view === 'map') c.navigation.ensure(node.id);
-      else el.scrollIntoView({ block: 'nearest' });
-    });
-    return () => cancelAnimationFrame(frame);
+    if (c.view === 'map') c.navigation.ensure(node.id);
+    else el.scrollIntoView({ block: 'nearest' });
   }, [node.id]);
   return (
     <input
@@ -70,6 +67,7 @@ export function NewHeadingInput({ editor: c, node }: Props) {
           blurred.current = true;
           return;
         }
+        if (c.suspendTitleEditOnBlur('newHeading', node.id, e)) return;
         void c.perform(() => c.finishHeading(title, 'blur'));
       }}
       onKeyDown={(e) => {
@@ -123,8 +121,9 @@ export function NodeTitle({ editor: c, node }: Props) {
           onChange={(e) => c.edit(node, 'title', editedTitle(e.target.value, editableHeading))}
           onCompositionStart={() => c.composition(node.id, true)}
           onCompositionEnd={() => c.composition(node.id, false)}
-          onBlur={() => {
+          onBlur={(e) => {
             if (c.composingNodes.current.has(node.id)) return;
+            if (c.suspendTitleEditOnBlur('editing', node.id, e)) return;
             if (editable.trim() && raw.length <= 500) c.setEditing(undefined);
             void c.perform(c.flush);
           }}
@@ -152,14 +151,18 @@ export function NodeTitle({ editor: c, node }: Props) {
       {...c.focusProps(node.id)}
       onClick={(event) => {
         if (!event.ctrlKey && !event.metaKey && !event.shiftKey)
-          event.currentTarget.focus({ preventScroll: true });
+          c.focusWithoutSelecting(event.currentTarget);
         c.select(node.id, event);
         event.stopPropagation();
       }}
       onDoubleClick={(e) => {
         e.stopPropagation();
+        if (e.ctrlKey || e.metaKey || e.shiftKey) return;
         if (c.view === 'map') c.beginInlineEdit(node);
-        else if (!c.locked) c.setEditing(node.id);
+        else if (!c.locked) {
+          c.setSelection([node.id]);
+          c.setEditing(node.id);
+        }
       }}
     >
       {heading?.prefix && <small className="mw-node-number">{heading.prefix.trim()}</small>}
@@ -176,12 +179,13 @@ export function FoldButton({ editor: c, node, hasBody }: Props & { hasBody?: boo
   return (
     <button
       className="mw-fold"
-      title={c.t('fold')}
+      disabled={c.locked || c.busy || !!c.recovery || !!c.newHeading}
+      title={c.t('fold') + ' · ' + c.t('foldAltHint')}
       aria-label={c.t('fold')}
       aria-expanded={!collapsed}
       onClick={(e) => {
         e.stopPropagation();
-        c.navigation.toggleFold(node.id);
+        void c.perform(() => c.navigation.toggleFold(node.id, e.altKey));
       }}
     >
       <Icon name="right" />
@@ -199,7 +203,24 @@ export function StateBadges({ editor: c, node, part }: Props & { part?: 'heading
   const state = c.nodeStatus(node.id, part);
   return state ? (
     <span className="mw-state-word" data-badge={state}>
-      {c.t(stateLabels[state])}
+      {c.t(state === 'pending' && c.view === 'map' ? 'hasChanges' : stateLabels[state])}
+    </span>
+  ) : null;
+}
+export function FoldBadges({ editor: c, node }: Props) {
+  const hidden = node.collapsed && c.navigation.counts.get(node.id);
+  return hidden ? (
+    <span className="mw-fold-badges">
+      {hidden.pending > 0 && (
+        <span className="mw-state-word" data-badge="pending">
+          {c.t('hiddenPending').replace('{n}', String(hidden.pending))}
+        </span>
+      )}
+      {hidden.selected > 0 && (
+        <span className="mw-state-word" data-badge="selected">
+          {c.t('hiddenSelected').replace('{n}', String(hidden.selected))}
+        </span>
+      )}
     </span>
   ) : null;
 }
@@ -239,7 +260,10 @@ export function BodyNoteFields({ editor: c, node }: Props) {
       </div>
       {input(field)}
       <details key={node.id} className="mw-writing-note">
-        <summary>{c.t('noteExcluded')}</summary>
+        <summary>
+          <Icon name="right" />
+          {c.t('noteExcluded')}
+        </summary>
         {input('note')}
       </details>
     </div>

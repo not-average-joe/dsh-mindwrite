@@ -27,6 +27,9 @@ const badgeCache = new WeakMap<Snapshot, string[]>();
 export function snapshotView(s: Snapshot, path: string, includeImportNumbering = true) {
   const d = s.document;
   const latest = d.history.at(-1);
+  const redo = d.history[d.cursor];
+  const restored =
+    redo?.id.startsWith('delete:') && redo.patch?.changes.find((c) => c.before && !c.after);
   const adoptedIds =
     badgeCache.get(s) ??
     (d.cursor && d.history[d.cursor - 1]?.label === 'AI'
@@ -60,9 +63,11 @@ export function snapshotView(s: Snapshot, path: string, includeImportNumbering =
     ...(d.historyLimited ? { historyLimited: true } : {}),
     ...(latest?.label === 'AI' ? { adoptionId: latest.id } : {}),
     adoptedIds,
+    ...(restored && { redoDeletion: { group: redo.id, target: restored.id } }),
     canUndo: d.cursor > 0,
     canRedo: d.cursor < d.history.length,
     lastAi: d.history[d.cursor - 1]?.label === 'AI',
+    ...(d.history[d.cursor - 1]?.label === 'AI' && { undoAdoptionId: d.history[d.cursor - 1].id }),
   };
 }
 

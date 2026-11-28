@@ -1,9 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 export const onboardingKey = 'mindwrite:onboarding:v1';
-const initial = { selection: false, review: false, blankDrag: false, plus: false };
+const initial = {
+  selection: false,
+  review: false,
+  blankDrag: false,
+  blankDragMouse086: false,
+  plus: false,
+};
 export type Hint = keyof typeof initial;
 const hints = Object.keys(initial) as Hint[];
+
+export function preferChapterHint(event?: MouseEvent) {
+  const type = (event as PointerEvent | undefined)?.pointerType;
+  return type ? type === 'touch' || type === 'pen' : undefined;
+}
 
 /** Shared by the editors on this page, including when storage access throws. */
 export function onboardingMemory() {
@@ -36,6 +47,7 @@ export function onboardingMemory() {
     shown(hint: Hint) {
       if (read()[hint]) return false;
       seen[hint] = true;
+      if (hint === 'blankDragMouse086') seen.blankDrag = true;
       write();
       return true;
     },

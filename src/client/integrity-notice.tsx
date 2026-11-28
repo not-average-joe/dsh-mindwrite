@@ -77,7 +77,7 @@ const summaryNotice: ConversationNodeDefinition<Summary> = {
     return source.kind === 'mindwrite-suggestions' &&
       Number.isSafeInteger(source.count) &&
       Number.isSafeInteger(source.turn) &&
-      source.count! > 0 &&
+      source.count! >= 0 &&
       source.turn! > 0
       ? { id: String(event.data.id), role: 'start' }
       : null;

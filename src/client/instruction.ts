@@ -1,40 +1,14 @@
+import type { scopeModel } from '../selection-scope.ts';
 /** Bind an instruction to both the document and selection, including during the
  * render before React's selection-change cleanup runs. Selection order is not scope. */
-export function instructionSelectionKey(
-  documentId: string,
-  ids: string[],
-  chapterLead?: string,
-): string {
-  return JSON.stringify([documentId, [...new Set(ids)].sort(), chapterLead]);
+export function instructionSelectionKey(documentId: string, ids: string[]): string {
+  return JSON.stringify([documentId, [...new Set(ids)].sort()]);
 }
 export function instructionForSelection(draft: { key: string; text: string }, key: string): string {
   return draft.key === key ? draft.text : '';
 }
 
-/** Project the grant into document order without changing the author's selection anchor. */
-export function aiTargets(
-  document: string,
-  order: Iterable<string>,
-  selection: string[],
-  chapterLead?: string,
-) {
-  const selected = new Set(selection);
-  const ids: string[] = [];
-  const bodyIds: string[] = [];
-  for (const id of order) {
-    if (selected.has(id)) ids.push(id);
-    if (selected.has(id) || id === chapterLead) bodyIds.push(id);
-  }
-  const includesLead = ids.length > 0 && bodyIds.length > ids.length;
-  const leadId = includesLead ? chapterLead : undefined;
-  return {
-    ids,
-    bodyIds: includesLead ? bodyIds : ids,
-    leadId,
-    key: instructionSelectionKey(document, ids, leadId),
-  };
-}
-export type AiTargets = ReturnType<typeof aiTargets>;
+export type AiTargets = ReturnType<ReturnType<typeof scopeModel>['resolve']> & { key: string };
 
 export const polishAction = {
   zh: '润色',
@@ -68,8 +42,8 @@ export const writingActions = [
 
 export type WritingAction = (typeof writingActions)[number];
 
-export function actionTargetIds(scope: AiTargets, mode: string, action?: WritingAction) {
-  return mode === 'polish' && (!action || action === polishAction) ? scope.bodyIds : scope.ids;
+export function actionTargetIds(scope: AiTargets, mode: string) {
+  return mode === 'polish' ? scope.bodyIds : scope.ids;
 }
 
 export function writingInstruction(action: WritingAction, author: string) {

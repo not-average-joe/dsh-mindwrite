@@ -45,6 +45,13 @@ export function DocumentTools({ editor: c }: WithEditor) {
           ) : (
             <p>{c.t('healthClean')}</p>
           )}
+          <ActionButton
+            editor={c}
+            label="copySelectionLog"
+            action={() =>
+              navigator.clipboard.writeText(JSON.stringify(c.navigation.selectionLog.current))
+            }
+          />
         </div>
       </aside>
     );
@@ -95,7 +102,7 @@ export function DocumentTools({ editor: c }: WithEditor) {
             />
             <ActionButton
               editor={c}
-              label="pastePreview"
+              label={c.pastePreview ? 'parseAgain' : 'pastePreview'}
               className={c.pastePreview ? undefined : 'mw-primary'}
               disabled={!c.pasteText.trim()}
               action={c.previewPaste}
@@ -125,46 +132,56 @@ export function DocumentTools({ editor: c }: WithEditor) {
               {c.t('allChanges')}
             </label>
             <div className="mw-revision-rows">
-              {c.revisionData?.rows
-                .filter((row) => !c.onlyChanges || !row.flags.includes('未改动'))
-                .map((row) => (
-                  <article key={row.id} data-revision-row={row.id}>
-                    <header>
-                      <strong>{row.flags.join(' · ')}</strong>
-                      {row.nodeId && (
-                        <label>
-                          <input
-                            type="checkbox"
-                            aria-label={c.labels.get(row.nodeId)}
-                            checked={c.selection.includes(row.nodeId)}
-                            onChange={(e) =>
-                              c.setSelection(
-                                e.target.checked
-                                  ? [...c.selection, row.nodeId!]
-                                  : c.selection.filter((id) => id !== row.nodeId),
-                              )
-                            }
-                          />
-                          {c.labels.get(row.nodeId)}
-                        </label>
-                      )}
-                    </header>
-                    <div className="mw-revision-columns">
-                      <section>
-                        <h4>{c.t('originalClause')}</h4>
-                        <pre>{row.original}</pre>
-                      </section>
-                      <section>
-                        <h4>{c.t('currentClause')}</h4>
-                        <pre>{row.current}</pre>
-                      </section>
-                      <section>
-                        <h4>{c.t('revisionReason')}</h4>
-                        <pre>{row.note || '—'}</pre>
-                      </section>
-                    </div>
-                  </article>
-                ))}
+              <table className="mw-revision-table">
+                <thead>
+                  <tr>
+                    <th scope="col">{c.t('originalClause')}</th>
+                    <th scope="col">{c.t('currentClause')}</th>
+                    <th scope="col">{c.t('revisionReason')}</th>
+                  </tr>
+                </thead>
+                {c.revisionData?.rows
+                  .filter((row) => !c.onlyChanges || !row.flags.includes('未改动'))
+                  .map((row) => (
+                    <tbody key={row.id} data-revision-row={row.id}>
+                      <tr className="mw-revision-meta">
+                        <td colSpan={3}>
+                          <div className="mw-revision-row-head">
+                            <strong>{row.flags.join(' · ')}</strong>
+                            {row.nodeId && (
+                              <label>
+                                <input
+                                  type="checkbox"
+                                  aria-label={c.labels.get(row.nodeId)}
+                                  checked={c.selection.includes(row.nodeId)}
+                                  onChange={(e) =>
+                                    c.setSelection(
+                                      e.target.checked
+                                        ? [...c.selection, row.nodeId!]
+                                        : c.selection.filter((id) => id !== row.nodeId),
+                                    )
+                                  }
+                                />
+                                <span>{c.labels.get(row.nodeId)}</span>
+                              </label>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                      <tr className="mw-revision-cells">
+                        <td>
+                          <pre>{row.original}</pre>
+                        </td>
+                        <td>
+                          <pre>{row.current}</pre>
+                        </td>
+                        <td>
+                          <pre>{row.note || '—'}</pre>
+                        </td>
+                      </tr>
+                    </tbody>
+                  ))}
+              </table>
             </div>
           </>
         )}

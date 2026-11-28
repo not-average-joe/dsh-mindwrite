@@ -6,6 +6,7 @@ import { breakpoints, mapTokens as map, styleTokens } from '../style-tokens.ts';
 import type { Arrangement } from './layout.ts';
 
 export interface MapCardSource {
+  foldCounts?: ReadonlyMap<string, import('./folding.ts').FoldCounts>;
   value: (node: MindNode, field: 'title' | 'body') => string;
   numbers: ReadonlyMap<string, NumberedTitle>;
   language: string;
@@ -132,7 +133,9 @@ export function describeMapCard(
     ),
   );
   const excerptLines = excerpt
-    ? !dense && textWidth(excerpt, aux.size, available) > available
+    ? viewport >= breakpoints.narrow &&
+      !dense &&
+      textWidth(excerpt, aux.size, available) > available
       ? card.maxLines
       : card.minLines
     : 0;
@@ -141,7 +144,11 @@ export function describeMapCard(
   if (flow === 'column' && count) height += aux.line + card.gap + (capsule ? 2 * card.border : 0);
   if (flow !== 'column' && capsule) height = Math.max(height, aux.line + 2 * card.border);
   if (flow !== 'inline' && excerptLines) height += excerptLines * aux.line + card.gap;
-  if (!down && source.statuses?.has(node.id)) height += aux.line + card.gap;
+  const status = source.statuses?.get(node.id);
+  if (!down && status && status !== 'processing') height += aux.line + card.gap;
+  // Folding can display the selection count later. Its appearance must never move a card.
+  if (node.collapsed && (children.length || own)) height += aux.line + card.gap;
+  if (node.collapsed && source.foldCounts?.get(node.id)?.pending) height += aux.line + card.gap;
   const minHeight = tight
     ? map.right.narrowMinHeights[Math.min(depth, 2)]
     : compact

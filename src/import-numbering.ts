@@ -501,7 +501,8 @@ function importType(
     return { documentType: 'thesis', typeReason: 'importTopics' };
   if (hasTopicPair(headings, [/工作进展/u, /主要成效/u, /工作回顾/u]))
     return { documentType: 'report', typeReason: 'importTopics' };
-  if (chapterArticle) return { documentType: 'regulation', typeReason: 'importClauses' };
+  if (chapterArticle && headings.some((s) => /总则|附则|适用范围|监督管理/u.test(s)))
+    return { documentType: 'regulation', typeReason: 'importClauses' };
   if (headings.some((s) => /实施步骤|进度安排/u.test(s)))
     return { documentType: 'plan', typeReason: 'importTopics' };
   return { documentType: 'article', typeReason: 'importGenericType' };

@@ -80,7 +80,7 @@ const typeNames: [DocumentType, RegExp][] = [
   ['report', /报告|总结|述职/u],
   ['notice', /通知|通告/u],
   ['plan', /方案|计划|规划/u],
-  ['regulation', /办法|条例|规定|细则|制度|章程/u],
+  ['regulation', /办法|条例|规定|细则|制度|章程|守则/u],
 ];
 const documentNames = new RegExp(typeNames.map(([, names]) => names.source).join('|'), 'gu');
 
@@ -113,14 +113,18 @@ export function requestedDocumentType(text: string): DocumentType | undefined {
 }
 
 export function inferDocumentType(title: string, children: NodeInput[] = []): DocumentType {
-  const named = typeFromText(title);
+  const named = namedImportType(title);
   if (named) return named;
   const hasClause = (n: NodeInput): boolean =>
     n.sourceNumber?.unit === 'chapter' ||
     n.sourceNumber?.unit === 'article' ||
     /^第[零〇一二三四五六七八九十百千万两\d]+[章条]/u.test(n.title) ||
     !!n.children?.some(hasClause);
-  if (children.some(hasClause)) return 'regulation';
+  if (
+    children.some(hasClause) &&
+    children.some((n) => /总则|附则|适用范围|监督管理/u.test(n.title))
+  )
+    return 'regulation';
   const headings = children.map((n) => n.title);
   if (headings.some((t) => /研究方法|文献综述/.test(t))) return 'thesis';
   if (headings.some((t) => /工作进展|主要成效|工作回顾/.test(t))) return 'report';

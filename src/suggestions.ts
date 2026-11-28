@@ -1,4 +1,9 @@
-import { checkParagraphChange, paragraphSelection, replaceParagraphs } from './paragraphs.ts';
+import {
+  checkParagraphChange,
+  naturalParagraphs,
+  paragraphSelection,
+  replaceParagraphs,
+} from './paragraphs.ts';
 import { z } from 'zod';
 import {
   find,
@@ -42,6 +47,12 @@ export const batchesSchema = z
       id: z.string(),
       time: z.string(),
       entries: z.array(suggestionSchema).min(1).max(3000).refine(uniqueIds, '建议条目 ID 重复'),
+      progress: z
+        .object({
+          suggested: z.number().int().nonnegative(),
+          unchanged: z.number().int().nonnegative(),
+        })
+        .optional(),
     }),
   )
   .refine(uniqueIds, '建议批次 ID 重复');
@@ -70,9 +81,114 @@ export interface RevisionTarget extends RevisionPin {
 }
 export const reviewKey = (batchId: string, id: string) => JSON.stringify([batchId, id]);
 
+export type ReviewProgress = NonNullable<SuggestionBatch['progress']>;
+export const bulkTargetSchema = reviewDraftSchema
+  .pick({ batchId: true, id: true, digest: true })
+  .extend({
+    skip: z.enum(['conflict', 'hand', 'revising']).optional(),
+  });
+export type BulkTarget = z.infer<typeof bulkTargetSchema>;
+export type SkipReason = NonNullable<BulkTarget['skip']>;
+export type BulkResult = { handled: number; skipped: Record<SkipReason, number> };
+export function reviewProgressText(template: string, progress: ReviewProgress) {
+  return template
+    .replace('{checked}', String(progress.suggested + progress.unchanged))
+    .replace('{suggested}', String(progress.suggested))
+    .replace('{unchanged}', String(progress.unchanged));
+}
+
+export function conflictReason(entry: Suggestion, current?: MindNode) {
+  if (entry.field === 'body' && entry.paragraphs) {
+    try {
+      checkParagraphChange(entry.before, entry.after, entry.paragraphs);
+    } catch {
+      return 'invalidReviewRange';
+    }
+    if (current && entry.before !== current.body) {
+      const count = naturalParagraphs(current.body).length;
+      if (entry.paragraphs.some((n) => n > count)) return 'missingReviewParagraph';
+    }
+  }
+  if (!current) return 'missingNode';
+  if (entry.field === 'children') {
+    return current.children.length !== entry.originalIds.length ||
+      current.children.some((n, i) => n.id !== entry.originalIds[i]) ||
+      entry.additions.some((a) => a.beforeId && !entry.originalIds.includes(a.beforeId))
+      ? 'changedChildren'
+      : undefined;
+  }
+  return (current[entry.field] ?? '') !== entry.before ? 'changedField' : undefined;
+}
+
 export interface Adoption {
   batchId: string;
   ids: string[];
+}
+
+/** A bulk decision only includes the versions the author saw. Each skipped item counts once. */
+export function planBulkReview(
+  root: MindNode,
+  batches: SuggestionBatch[],
+  targets: BulkTarget[],
+  drafts: ReviewDraft[],
+  revising: RevisionPin[],
+  digestOf: (entry: Suggestion) => string,
+) {
+  const nodes = new Map(flatten(root).map(({ node }) => [node.id, node]));
+  const available = new Map<string, Suggestion>();
+  const fields = new Map<string, Suggestion[]>();
+  for (const batch of batches)
+    for (const entry of batch.entries) {
+      available.set(reviewKey(batch.id, entry.id), entry);
+      const field = reviewKey(entry.id, entry.field);
+      const variants = fields.get(field) ?? [];
+      variants.push(entry);
+      fields.set(field, variants);
+    }
+  const hand = new Set(
+    drafts.filter((d) => d.value !== undefined).map((d) => reviewKey(d.batchId, d.id)),
+  );
+  const active = new Set(revising.map((pin) => reviewKey(pin.batchId, pin.id)));
+  const skipped = { conflict: 0, hand: 0, revising: 0 };
+  const accepted = new Map<string, Suggestion[]>();
+  const seen = new Set<string>();
+  const exclusions = new Map<string, SkipReason>();
+  for (const target of targets) {
+    const key = reviewKey(target.batchId, target.id);
+    if (seen.has(key)) throw new MindError('SUGGESTION', '待审名单中有重复项，请刷新后重试。');
+    seen.add(key);
+    const entry = available.get(key);
+    let reason: SkipReason | undefined;
+    if (active.has(key) || target.skip === 'revising') reason = 'revising';
+    else if (hand.has(key) || target.skip === 'hand') reason = 'hand';
+    else if (
+      !entry ||
+      target.skip ||
+      digestOf(entry) !== target.digest ||
+      conflictReason(entry, nodes.get(entry.id)) ||
+      fields
+        .get(reviewKey(entry.id, entry.field))!
+        .some(
+          (other) =>
+            other !== entry &&
+            (entry.field !== 'body' ||
+              other.field !== 'body' ||
+              !entry.paragraphs ||
+              !other.paragraphs ||
+              other.paragraphs.some((n) => entry.paragraphs!.includes(n))),
+        )
+    )
+      reason = 'conflict';
+    if (reason) {
+      skipped[reason]++;
+      exclusions.set(key, reason);
+    } else if (entry) {
+      const entries = accepted.get(target.batchId) ?? [];
+      entries.push(entry);
+      accepted.set(target.batchId, entries);
+    }
+  }
+  return { accepted, skipped, exclusions };
 }
 
 export function suggestedEntries(
@@ -147,7 +263,9 @@ export function mergeBatches(queues: SuggestionBatch[][]) {
   return { batches: [...merged.values()], conflicts };
 }
 
-export function pendingBatches(batches: SuggestionBatch[], done?: Adoption) {
+export function pendingBatches(batches: SuggestionBatch[], done?: Adoption, others?: Adoption[]) {
+  if (others?.length)
+    batches = others.reduce((left, receipt) => pendingBatches(left, receipt), batches);
   if (!done) return batches;
   const batch = batches.find((b) => b.id === done.batchId);
   if (!batch) return batches;
@@ -172,6 +290,7 @@ export function adoptionOperations(
     throw new MindError('SUGGESTION', '请逐条修改建议');
   const conflict = () =>
     new MindError('CONFLICT', '生成建议后，该处原文已有修改。请保留现稿并重新生成建议。');
+  const bodies = new Map<string, string>();
   return entries.flatMap<Operation>((e) => {
     const current = find(root, e.id);
     const value = proposalValue(e, edit);
@@ -180,9 +299,9 @@ export function adoptionOperations(
       if (typeof value !== 'string') throw new MindError('SUGGESTION', '请输入建议文字');
       if (e.field === 'body' && e.paragraphs) {
         checkParagraphChange(e.before, e.after, e.paragraphs);
-        return [
-          { type: 'update', id: e.id, body: replaceParagraphs(current.body, e.paragraphs, value) },
-        ];
+        const body = replaceParagraphs(bodies.get(e.id) ?? current.body, e.paragraphs, value);
+        bodies.set(e.id, body);
+        return [{ type: 'update', id: e.id, body }];
       }
       return [{ type: 'update', id: e.id, [e.field]: value }];
     }

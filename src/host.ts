@@ -10,18 +10,20 @@ import type {} from '@deepseek-ai/dsh-client-connection';
 import type {} from '@deepseek-ai/dsh-session-persistence';
 import type {} from '@deepseek-ai/dsh-sandbox-policy';
 import { z } from 'zod';
+import { scopeModel, authorizeScopes, fieldForMode } from './selection-scope.ts';
 import { MindError, operationSchema } from './model.ts';
 import { fullText, markdown } from './format.ts';
 import { exportDocx, exportRevisionDocx, importDocxDetailed } from './office.ts';
 import { createFiles, snapshotView as view } from './host/files.ts';
 import { registerTools, versionFields } from './host/tools.ts';
-import { quoteScheme, registerQuotes } from './host/quotes.ts';
+import { scopeKindSchema, quoteScheme, registerQuotes } from './host/quotes.ts';
 import { createScopeLock } from './host/scope-lock.ts';
 import { WRITING_PROMPT } from './host/prompt.ts';
-import { editsSchema } from './suggestions.ts';
+import { bulkTargetSchema, editsSchema } from './suggestions.ts';
 import { exportCheck } from './export-check.ts';
 import { documentHealth, healthFixes } from './health.ts';
 import { treePatch } from './history.ts';
+import type { Snapshot } from './store.ts';
 import { pasteTextLimit } from './paste-tree.ts';
 import { revisionRows } from './revisions.ts';
 
@@ -77,6 +79,7 @@ export function apply(ctx: Context) {
           knownPath: z.string().optional(),
           knownSuggestions: z.string().optional(),
           knownDrafts: z.string().optional(),
+          knownProgress: z.string().optional(),
         })
         .parse(payload);
       const path = q.path ?? (await currentPath(sessionId));
@@ -85,11 +88,21 @@ export function apply(ctx: Context) {
       const available = await files.files(sessionId);
       if (!path) return { files: available, snapshot: null, locked: false };
       const { key } = await keyOf(sessionId, path);
+      const active =
+        scope?.key === key
+          ? {
+              mode: scope.mode,
+              ids: scope.ids,
+              ...(scope.paragraphs?.length && {
+                paragraphs: scope.paragraphs.map(({ nodeId, ordinal }) => ({ nodeId, ordinal })),
+              }),
+            }
+          : null;
       if (scope?.key === key && integrity?.kind === 'failed')
         return {
           files: available,
           locked: true,
-          scope: { mode: scope.mode, ids: scope.ids },
+          scope: active,
           alert: integrity,
         };
       const s = await store.read(key);
@@ -101,7 +114,10 @@ export function apply(ctx: Context) {
         snapshot:
           q.known === s.token && (!q.knownPath || q.knownPath === path) ? undefined : view(s, path),
         locked: !!scope,
-        scope: scope ? { mode: scope.mode, ids: scope.ids } : null,
+        // The pathless tab-discovery poll only needs the active file.
+        progress:
+          active && q.path ? store.generationProgress(sessionId, key, q.knownProgress) : undefined,
+        scope: active,
         alert: store.alerts.get(sessionId) ?? null,
       };
     }
@@ -137,8 +153,14 @@ export function apply(ctx: Context) {
     }
     const { key, path } = await keyOf(sessionId, a.path);
     if (endpoint === 'review-quote') {
-      const q = reviewPin.extend({ scheme: quoteScheme.optional() }).parse(payload);
-      return quotes.issueReview(sessionId, key, path, q, q, q.scheme);
+      const q = reviewPin
+        .extend({
+          scheme: quoteScheme.optional(),
+          fresh: z.boolean().optional(),
+          readOnly: z.boolean().optional(),
+        })
+        .parse(payload);
+      return quotes.issueReview(sessionId, key, path, q, q, q.scheme, q.readOnly);
     }
     if (endpoint === 'review-draft') {
       const q = reviewPin
@@ -153,11 +175,20 @@ export function apply(ctx: Context) {
           nodeId: z.string().min(1),
           scheme: quoteScheme.optional(),
           paragraph: z.number().int().positive().optional(),
+          fresh: z.boolean().optional(),
+          scopeKind: scopeKindSchema.optional(),
+          anchors: z.array(z.string()).max(3000).optional(),
         })
         .parse(payload);
       if (endpoint === 'reference')
         return quotes.reference(sessionId, key, q, q.nodeId, q.scheme, q.paragraph);
       return quotes.issue(sessionId, key, path, q, q.nodeId, q.scheme, q.paragraph);
+    }
+    if (endpoint === 'confirm-cards') {
+      const q = common
+        .extend({ ...versionFields, cards: z.array(z.string()).min(1).max(3000) })
+        .parse(payload);
+      return quotes.confirmCards(sessionId, key, q, q.cards);
     }
     if (endpoint === 'quote-state') {
       const q = common
@@ -205,6 +236,27 @@ export function apply(ctx: Context) {
         .parse(payload);
       return view(await store.change(key, q, sessionId, 'human', q.operations), path);
     }
+    async function deletionView(s: Snapshot) {
+      const snapshot = view(s, path);
+      try {
+        return { ...snapshot, deletionReviews: await store.suggestionState(key, sessionId, s) };
+      } catch {
+        // The manuscript write succeeded. The regular state poll retries an unavailable review list.
+        return snapshot;
+      }
+    }
+    if (endpoint === 'delete-sections') {
+      const q = common
+        .extend({
+          ...versionFields,
+          ids: z.array(z.string()).min(1).max(3000),
+          knownSuggestions: z.string().optional(),
+          knownDrafts: z.string().optional(),
+        })
+        .parse(payload);
+      const { snapshot, ...receipt } = await store.deleteSections(key, q, sessionId, q.ids, q);
+      return { ...receipt, snapshot: await deletionView(snapshot) };
+    }
     if (endpoint === 'paste') {
       const text = z.string().max(pasteTextLimit),
         title = z.string().min(1).max(500);
@@ -232,7 +284,34 @@ export function apply(ctx: Context) {
       const q = common
         .extend({ ...versionFields, redo: z.boolean().optional(), aiOnly: z.boolean().optional() })
         .parse(payload);
-      return view(await store.undo(key, q, sessionId, q.redo, q.aiOnly), path);
+      const s = await store.undo(key, q, sessionId, q.redo, q.aiOnly);
+      const d = s.document;
+      const step = d.history[q.redo ? d.cursor - 1 : d.cursor];
+      return step?.id.startsWith('delete:')
+        ? { ...(await deletionView(s)), redoneDeletion: s.redoneDeletion }
+        : view(s, path);
+    }
+    if (endpoint === 'suggestion-bulk') {
+      const q = common
+        .extend({
+          ...versionFields,
+          targets: z.array(bulkTargetSchema).min(1),
+          adopt: z.boolean(),
+        })
+        .parse(payload);
+      const { snapshot, decision } = await store.decideBulk(
+        key,
+        q,
+        sessionId,
+        q.targets,
+        q.adopt,
+        signal,
+      );
+      return {
+        snapshot: view(snapshot, path),
+        decision,
+        ...(await store.suggestionState(key, sessionId, snapshot)),
+      };
     }
     if (endpoint === 'suggestion') {
       const q = common
@@ -318,6 +397,20 @@ export function apply(ctx: Context) {
         mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       };
     }
+    if (endpoint === 'ai-scope') {
+      const q = common
+        .extend({
+          ...versionFields,
+          documentId: z.string(),
+          cards: z.array(z.string()).min(1).max(3000),
+          mode: z.enum(['polish', 'title', 'note', 'expand']),
+          instruction: z.string().max(5000),
+          expansion: expansion.optional(),
+          confirmed: z.boolean().optional(),
+        })
+        .parse(payload);
+      return quotes.startPanel(sessionId, key, path, q);
+    }
     if (endpoint === 'ai') {
       const q = common
         .extend({
@@ -327,10 +420,17 @@ export function apply(ctx: Context) {
           instruction: z.string().max(5000),
           expansion: expansion.optional(),
         })
+        .strict()
         .parse(payload);
+      // Old panels explicitly requested individual nodes. Keep that wire format node-only.
+      const saved = await store.read(key);
+      const model = scopeModel(saved.document.root);
+      const grants = q.ids.map((nodeId) => model.freeze({ nodeId }, fieldForMode(q.mode)));
+      const { ids } = authorizeScopes(grants, q.mode);
       return scopeLock.start(sessionId, key, path, {
         ...q,
-        expansion: q.expansion ?? (await store.read(key)).document.expansionDefault,
+        ids,
+        expansion: q.expansion ?? saved.document.expansionDefault,
       });
     }
     if (endpoint === 'retry-staging') return scopeLock.retry(sessionId);
@@ -414,9 +514,11 @@ export function apply(ctx: Context) {
     'select',
     'import',
     'change',
+    'delete-sections',
     'paste',
     'undo',
     'ai',
+    'ai-scope',
     'cancel',
     'retry-staging',
     'export',
@@ -426,9 +528,11 @@ export function apply(ctx: Context) {
     'quote',
     'reference',
     'quote-state',
+    'confirm-cards',
     'review-quote',
     'review-draft',
     'suggestion',
+    'suggestion-bulk',
     'profile',
     'expansion-default',
     'health',

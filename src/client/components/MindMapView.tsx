@@ -1,18 +1,24 @@
-import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AddNodeButton, FoldButton, NodeTitle, StateBadges } from './NodeEditor.tsx';
+import { useNodeDrag } from '../hooks/useNodeDrag.ts';
+import React, { useLayoutEffect, useMemo, useRef } from 'react';
+import { AddNodeButton, FoldButton, FoldBadges, NodeTitle, StateBadges } from './NodeEditor.tsx';
 import { ActionButton, type WithEditor } from './toolbar.tsx';
 import {
   arrangements,
   connections,
   exitPort,
+  handleSizes,
   type Arrangement,
   type LayoutNode,
 } from '../layout.ts';
 import { useMapGestures } from '../hooks/useMapGestures.ts';
 import { MapEditCard } from './InlineEditor.tsx';
 import { styleTokens, breakpoints, mapTokens } from '../../style-tokens.ts';
+import { FoldLevels } from './FoldLevels.tsx';
 import { Icon } from './Icon.tsx';
 import type { MapCardContent } from '../map-card.ts';
+import { isBranch, type ScopeItem } from '../../selection-scope.ts';
+import { scopeMark, scopeNodeCaption } from '../scope-presentation.ts';
+import { NodeScopeCaption } from './NodeScopeCaption.tsx';
 
 export function LayoutSelect({ editor: c }: WithEditor) {
   return (
@@ -37,7 +43,29 @@ export function MindMapView({
   openMenu: (node: HTMLElement, x: number, y: number) => void;
 }) {
   const marquee = useMapGestures(c, openMenu);
+  useNodeDrag(c, c.board);
   const layout = c.layout;
+  const dense = c.visible.length > mapTokens.denseAbove;
+  useLayoutEffect(() => {
+    const port = c.board.current;
+    if (!port || !dense || c.navigation.hideLabels || typeof IntersectionObserver === 'undefined')
+      return;
+    // Prepare only the cards and chapters around the reading viewport. Promoting a newly
+    // focused card during pointerdown makes the first animated frames wait for rasterization.
+    const layers = port.querySelectorAll('.mw-node, [data-map-branch]');
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const { target, isIntersecting } of entries)
+          target.toggleAttribute('data-map-visible', isIntersecting);
+      },
+      { root: port, rootMargin: `${2 * styleTokens.space.gutter}px` },
+    );
+    for (const layer of layers) observer.observe(layer);
+    return () => {
+      observer.disconnect();
+      for (const layer of layers) layer.removeAttribute('data-map-visible');
+    };
+  }, [c.board, c.visible, dense, c.navigation.hideLabels]);
   // Layouts visit each chapter and its descendants together in document order.
   const branches = useMemo(() => {
     const groups = new Map<string, LayoutNode[]>();
@@ -49,181 +77,128 @@ export function MindMapView({
     }
     return groups;
   }, [layout]);
-  const downSelection = c.navigation.arrangement === 'down' ? c.selection : undefined;
-  const rings = useMemo(() => downSelection && new Set(downSelection), [downSelection]);
   const paths = useMemo(() => {
     const chapters = Array.from(branches.values(), (rows) => rows[0]);
     const result = new Map(
-      connections(chapters, c.navigation.arrangement, rings).map(({ row, path }) => [
-        row.node.id,
-        path,
-      ]),
+      connections(chapters, c.navigation.arrangement).map(({ row, path }) => [row.node.id, path]),
     );
     for (const rows of branches.values()) {
       const { x, y } = rows[0];
       const local = rows.map((row) => ({ ...row, x: row.x - x, y: row.y - y }));
-      for (const { row, path } of connections(local, c.navigation.arrangement, rings))
+      for (const { row, path } of connections(local, c.navigation.arrangement))
         result.set(row.node.id, path);
     }
     return result;
-  }, [branches, c.navigation.arrangement, rings]);
-  // Work up the document once, including any selected descendants hidden by a fold.
-  const active = useMemo(() => {
-    const ids = new Set(c.selection);
-    if (c.newHeading && ids.has(c.newHeading.node.id)) ids.add(c.newHeading.parentId);
-    if (ids.size) {
-      for (let i = c.rows.length - 1; i >= 0; i--) {
-        const { node, parent } = c.rows[i];
-        if (parent && ids.has(node.id)) ids.add(parent.id);
-      }
-    }
-    return ids;
-  }, [c.selection, c.rows, c.newHeading]);
+  }, [branches, c.navigation.arrangement]);
+  const paintedPaths = useRef(new WeakMap<LayoutNode['node'], React.ReactElement>());
   const edges = useMemo(() => {
+    const active = new Set<string>();
+    const references = new Set<string>();
+    for (const [id, owners] of c.targets.byNode) {
+      if (owners.some((i) => !i.readOnly && !i.reviewBatch && isBranch(i) && i.nodeId !== id))
+        active.add(id);
+      if (scopeMark(owners, id) === 'reference') references.add(id);
+    }
     function paint(rows: LayoutNode[]) {
       // Shared directory trunks must keep the selected stroke on top.
       const normal: React.ReactElement[] = [],
         highlighted: React.ReactElement[] = [];
       for (const row of rows) {
         const selected = active.has(row.node.id);
-        (selected ? highlighted : normal).push(
-          <path
-            key={row.node.id}
-            data-to={row.node.id}
-            data-active={selected}
-            d={paths.get(row.node.id)}
-          />,
-        );
+        const generating =
+          (selected &&
+            c.nodeStatus(row.node.id, 'heading') === 'processing' &&
+            row.parentId &&
+            c.nodeStatus(row.parentId, 'heading') === 'processing') ||
+          undefined;
+        const reference = references.has(row.node.id) || undefined;
+        const d = paths.get(row.node.id);
+        let edge = paintedPaths.current.get(row.node);
+        if (
+          !edge ||
+          edge.props.d !== d ||
+          edge.props['data-active'] !== selected ||
+          edge.props['data-generating'] !== generating ||
+          edge.props['data-reference'] !== reference
+        ) {
+          edge = (
+            <path
+              key={row.node.id}
+              data-to={row.node.id}
+              data-active={selected}
+              data-generating={generating}
+              data-reference={reference}
+              d={d}
+            />
+          );
+          paintedPaths.current.set(row.node, edge);
+        }
+        (selected ? highlighted : normal).push(edge);
       }
       return [...normal, ...highlighted];
     }
     const groups = [...branches.values()];
-    return (
-      <>
-        {paint(groups.slice(1).map((rows) => rows[0]))}
-        {groups.map((rows) => {
-          const head = rows[0];
-          return (
-            <g
-              key={head.node.id}
-              data-branch-edges={head.node.id}
-              transform={`translate(${head.x} ${head.y})`}
-            >
-              {paint(rows.slice(1))}
-              {c.navigation.arrangement !== 'directory' &&
-                rows.map((row) => {
-                  if (row.node.collapsed || !row.node.children.length) return null;
-                  const port = exitPort(row, c.navigation.arrangement, rings?.has(row.node.id));
-                  return (
-                    <circle
-                      key={row.node.id}
-                      cx={port.x - head.x}
-                      cy={port.y - head.y}
-                      r={styleTokens.manuscript.portRadius}
-                      data-active={row.node.children.some((child) => active.has(child.id))}
-                    />
-                  );
-                })}
-            </g>
-          );
-        })}
-      </>
+    const local = new Map(
+      groups.map((rows) => {
+        const head = rows[0];
+        return [
+          head.node.id,
+          <g>
+            {paint(rows.slice(1))}
+            {c.navigation.arrangement !== 'directory' &&
+              rows.map((row) => {
+                if (row.node.collapsed || !row.node.children.length) return null;
+                const port = exitPort(row, c.navigation.arrangement);
+                return (
+                  <circle
+                    key={row.node.id}
+                    cx={port.x - head.x}
+                    cy={port.y - head.y}
+                    data-active={row.node.children.some((child) => active.has(child.id))}
+                    data-generating={
+                      (c.nodeStatus(row.node.id, 'heading') === 'processing' &&
+                        row.node.children.some(
+                          (child) =>
+                            active.has(child.id) &&
+                            c.nodeStatus(child.id, 'heading') === 'processing',
+                        )) ||
+                      undefined
+                    }
+                  />
+                );
+              })}
+          </g>,
+        ];
+      }),
     );
-  }, [branches, paths, active, c.navigation.arrangement, rings]);
-  const previous = useRef<LayoutNode[]>([]);
-  const previousArrangement = useRef(c.navigation.arrangement);
-  const ghosts = useRef<React.Dispatch<React.SetStateAction<LayoutNode[]>> | null>(null);
-  useLayoutEffect(() => {
-    const next = layout?.nodes ?? [];
-    const ids = new Set(next.map((row) => row.node.id));
-    // Presentation-only exit ghosts never intercept selection, keyboard or drag events.
-    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const switched = previousArrangement.current !== c.navigation.arrangement;
-    const oldRows = new Map(previous.current.map((r) => [r.node.id, r]));
-    const folded = next.some(
-      (r) =>
-        oldRows.has(r.node.id) && !!oldRows.get(r.node.id)!.node.collapsed !== !!r.node.collapsed,
-    );
-    // Fading every removed card and then disposing its layer mid-slide stalls
-    // the dense canvas. The surviving chapters carry the visible fold motion.
-    const board = c.board.current;
-    const common = folded ? next.reduce((n, row) => n + Number(oldRows.has(row.node.id)), 0) : 0;
-    const instantFold = folded && Math.max(next.length, previous.current.length) - common > 40;
-    board?.toggleAttribute('data-instant-fold', instantFold);
-    const denseFold =
-      folded && Math.max(next.length, previous.current.length) > mapTokens.denseAbove;
-    const removed =
-      !reduce && !instantFold && !denseFold
-        ? previous.current.filter((row) => !ids.has(row.node.id))
-        : [];
-    const slides: Animation[] = [];
-    // Small maps previously animated both reordering and arrangement switches.
-    const smallMove =
-      next.length <= mapTokens.denseAbove &&
-      next.some((row) => {
-        const old = oldRows.get(row.node.id);
-        return old && (row.x !== old.x || row.y !== old.y);
-      });
-    if (board && !reduce && !instantFold && ((folded && !switched) || smallMove)) {
-      const slide = (element: Element | null, dx: number, dy: number) => {
-        if (element && (dx || dy))
-          slides.push(
-            element.animate([{ translate: dx + 'px ' + dy + 'px' }, { translate: 'none' }], {
-              duration: styleTokens.motion.move,
-              easing: 'linear',
-              fill: 'backwards',
-            }),
-          );
-      };
-      for (const container of board.querySelectorAll<HTMLElement>('[data-map-branch]')) {
-        const rows = branches.get(container.dataset.mapBranch!)!;
-        const head = rows[0],
-          oldHead = oldRows.get(head.node.id);
-        if (!oldHead) continue;
-        const dx = oldHead.x - head.x,
-          dy = oldHead.y - head.y;
-        slide(container, dx, dy);
-        slide(
-          board.querySelector('[data-branch-edges="' + CSS.escape(head.node.id) + '"]'),
-          dx,
-          dy,
-        );
-        for (const row of rows) {
-          const old = oldRows.get(row.node.id);
-          if (!old || (old.x - row.x === dx && old.y - row.y === dy)) continue;
-          slide(
-            container.querySelector('[data-node-id="' + CSS.escape(row.node.id) + '"]'),
-            old.x - row.x - dx,
-            old.y - row.y - dy,
-          );
-        }
+    return { trunks: paint(groups.slice(1).map((rows) => rows[0])), local };
+  }, [branches, paths, c.targets.byNode, c.nodeStatusKey, c.navigation.arrangement]);
+  const halos = useMemo(() => {
+    if (!layout || !c.targets.cards.some((i) => isBranch(i) && !i.readOnly && !i.reviewBatch))
+      return [];
+    const bounds = new Map<string, { left: number; top: number; right: number; bottom: number }>();
+    for (const { node, x, y, w, h } of layout.nodes) {
+      for (const owner of c.targets.byNode.get(node.id) ?? []) {
+        if (!isBranch(owner) || owner.readOnly || owner.reviewBatch) continue;
+        const box = bounds.get(owner.nodeId);
+        if (box) {
+          box.left = Math.min(box.left, x);
+          box.top = Math.min(box.top, y);
+          box.right = Math.max(box.right, x + w);
+          box.bottom = Math.max(box.bottom, y + h);
+        } else bounds.set(owner.nodeId, { left: x, top: y, right: x + w, bottom: y + h });
       }
     }
-    previousArrangement.current = c.navigation.arrangement;
-    previous.current = next;
-    if (removed.length) ghosts.current?.(removed);
-    // Fade the clipped viewport as one layer on large trees. Animating hundreds
-    // of off-screen left/top properties would lay out the entire canvas per frame.
-    const fade =
-      switched && next.length > mapTokens.denseAbove && !reduce && !instantFold
-        ? c.board.current?.animate(
-            [{ opacity: styleTokens.motion.initialOpacity }, { opacity: 1 }],
-            {
-              duration: styleTokens.motion.fade,
-              easing: 'ease-out',
-            },
-          )
-        : undefined;
-    const timer = removed.length
-      ? setTimeout(() => ghosts.current?.([]), styleTokens.motion.move)
-      : undefined;
-    return () => {
-      clearTimeout(timer);
-      if (removed.length) ghosts.current?.([]);
-      fade?.cancel();
-      slides.forEach((a) => a.cancel());
-    };
-  }, [layout]);
+    return Array.from(bounds, ([id, b]) => (
+      <div
+        key={id}
+        aria-hidden="true"
+        data-scope-halo={id}
+        data-generating={c.nodeStatus(id, 'heading') === 'processing' || undefined}
+        style={{ left: b.left, top: b.top, width: b.right - b.left, height: b.bottom - b.top }}
+      />
+    ));
+  }, [layout, c.targets.cards, c.targets.byNode, c.nodeStatusKey]);
   const navigation = useRef(c.navigation);
   navigation.current = c.navigation;
   useLayoutEffect(() => {
@@ -277,13 +252,8 @@ export function MindMapView({
   const live = useRef(c);
   live.current = c;
   const editing = c.editing || c.newHeading ? c : undefined;
-  const handleId = c.selection.length === 1 ? c.selection[0] : undefined;
-  const handleNode = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    handleNode.current?.style.setProperty('--mw-map-scale', `${c.zoom}`);
-  }, [handleId, c.zoom, layout]);
   const renderCard = useMemo(() => {
-    const selected = new Set(c.selection);
+    const returned = new Set(c.progress?.batch.entries.map((e) => e.id));
     const faceEditor = {
       ...c,
       select: (...args: Parameters<typeof c.select>) => live.current.select(...args),
@@ -302,65 +272,121 @@ export function MindMapView({
         top: number;
         w: number;
         h: number;
+        selected: boolean;
+        child: number;
+        sibling: number;
+        owners?: ScopeItem[];
         element: React.ReactElement;
       }
     >();
-    return (row: LayoutNode, head: LayoutNode, card: MapCardContent) => {
+    return (row: LayoutNode, origin: { x: number; y: number }, card: MapCardContent) => {
       const { node, w, h, depth } = row;
-      const left = row.x - head.x,
-        top = row.y - head.y;
+      const left = row.x - origin.x,
+        top = row.y - origin.y;
+      const current = live.current;
+      const selected = current.selection.includes(node.id);
+      const handles = selected && current.navigation.items.length === 1 && !current.newHeading;
+      const { child, sibling } = handles
+        ? handleSizes(row, current.layout!.nodes, current.navigation.arrangement, current.zoom)
+        : { child: 0, sibling: 0 };
+      const owners = current.targets.byNode.get(node.id);
       const previous = cache.get(node);
       if (
         previous &&
-        previous.left === left &&
-        previous.top === top &&
         previous.w === w &&
-        previous.h === h
-      )
+        previous.h === h &&
+        previous.selected === selected &&
+        previous.owners === owners &&
+        previous.child === child &&
+        previous.sibling === sibling
+      ) {
+        if (previous.left !== left || previous.top !== top) {
+          previous.left = left;
+          previous.top = top;
+          previous.element = React.cloneElement(previous.element, {
+            style: { ...previous.element.props.style, translate: `${left}px ${top}px` },
+          });
+        }
         return previous.element;
+      }
+      const mark = owners && scopeMark(owners, node.id);
+      const narrow = current.navigation.editorWidth < breakpoints.narrow;
+      const parts = scopeNodeCaption(current, node, narrow);
+      const caption = parts.map((p) => p.text).join(' · ');
+      const cornerRead = mark === 'reference';
+      const metadata = cornerRead ? parts.filter((p) => p.kind !== 'reference') : parts;
+      const annotation = !!metadata.length && owners?.some((i) => !i.reviewBatch);
+      const state = current.nodeStatus(node.id);
+      const ready = current.locked && returned.has(node.id);
+      const writingBadge =
+        ready || state === 'processing' || state === 'pending' || state === 'applied';
       const element = (
         <div
           key={node.id}
-          ref={handleId === node.id ? handleNode : undefined}
           className="mw-node"
-          {...c.nodeProps(node)}
+          {...current.nodeProps(node)}
+          onClickCapture={(e) => {
+            if (
+              e.ctrlKey ||
+              e.metaKey ||
+              e.shiftKey ||
+              (e.target as HTMLElement).closest('button,input')
+            )
+              return;
+            const editor = live.current,
+              item = editor.review.items.find((i) => i.entry.id === node.id);
+            if (editor.locked) {
+              if (ready) {
+                e.stopPropagation();
+                editor.previewGeneration(node.id);
+              }
+              return;
+            }
+            if (item) {
+              e.stopPropagation();
+              editor.enterReview(item.key);
+            }
+          }}
+          data-scope-mark={writingBadge ? undefined : mark}
+          data-writing-badge={writingBadge || undefined}
           onDoubleClick={(e) => {
             e.stopPropagation();
-            if (!(e.target as HTMLElement)?.closest?.('button,input'))
+            if (
+              !e.ctrlKey &&
+              !e.metaKey &&
+              !e.shiftKey &&
+              !(e.target as HTMLElement)?.closest?.('button,input')
+            )
               live.current.beginInlineEdit(node);
           }}
-          aria-label={c.labels.get(node.id) ?? node.title}
-          onClick={(e) => {
-            const editor = live.current;
-            if (editor.navigation.hideLabels) {
-              editor.navigation.readable(node.id);
-              editor.onboarding.offer('selection');
-            } else editor.nodeInteraction(node).onClick(e);
-          }}
-          onDragOver={(e) => live.current.nodeInteraction(node).onDragOver(e)}
-          onDrop={(e) => live.current.nodeInteraction(node).onDrop(e)}
+          aria-label={[c.labels.get(node.id) ?? node.title, caption].filter(Boolean).join(' · ')}
+          onClick={(e) => live.current.nodeInteraction(node).onClick(e)}
           data-card-flow={card.flow}
           data-reading-body={card.hasBody || undefined}
           data-drop-axis={c.navigation.arrangement === 'down' && depth === 1 ? 'x' : 'y'}
           data-depth={Math.min(depth, 3)}
           style={
             {
-              left,
-              top,
+              translate: `${left}px ${top}px`,
               width: w,
               height: h,
+              '--mw-child-size': child + 'px',
+              '--mw-sibling-size': sibling + 'px',
               '--mw-map-title-lines': card.titleLines,
               '--mw-map-excerpt-lines': card.excerptLines,
             } as React.CSSProperties
           }
         >
           <div className="mw-card-marks" aria-hidden="true">
-            {!c.locked && (
+            {cornerRead && (
+              <span data-scope-caption="reference">{current.t('scopeReferenceShort')}</span>
+            )}
+            {!c.locked && !writingBadge && (
               <span className="mw-edit-pencil" title={c.t('doubleEdit')}>
                 <Icon name="edit" />
               </span>
             )}
-            {selected.has(node.id) && (
+            {!writingBadge && (mark === 'anchor' || (selected && !mark)) && (
               <span className="mw-selection-check">
                 <Icon name="check" />
               </span>
@@ -368,45 +394,62 @@ export function MindMapView({
           </div>
           <div className="mw-node-content">
             <NodeTitle editor={faceEditor} node={node} />
-            {card.count && <small className="mw-map-count">{card.count}</small>}
-            {card.excerpt && <small className="mw-map-excerpt">{card.excerpt}</small>}
+            {annotation && !writingBadge ? (
+              <small className="mw-map-scope" title={caption}>
+                <NodeScopeCaption parts={metadata} />
+              </small>
+            ) : (
+              !writingBadge &&
+              card.count && (
+                <small className="mw-map-count">{(!cornerRead && caption) || card.count}</small>
+              )
+            )}
+            {card.excerpt && (!annotation || writingBadge) && (
+              <small className="mw-map-excerpt">{card.excerpt}</small>
+            )}
           </div>
-          <StateBadges editor={faceEditor} node={node} />
+          {writingBadge && (
+            <div className="mw-node-status" key={ready ? 'ready' : state}>
+              {ready ? (
+                <span data-badge="ready">{current.t('readyToView')}</span>
+              ) : (
+                <StateBadges editor={current} node={node} />
+              )}
+            </div>
+          )}
+          {state === 'processing' && (
+            <span className="mw-node-track" aria-hidden="true">
+              <i />
+            </span>
+          )}
+          {state === 'conflict' && <StateBadges editor={current} node={node} />}
+          <FoldBadges editor={faceEditor} node={node} />
 
           <FoldButton editor={faceEditor} node={node} />
-          {!c.newHeading && c.selection.length === 1 && c.selection[0] === node.id && (
+          {handles && (
             <>
               {node.kind !== 'preamble' && <AddNodeButton editor={faceEditor} node={node} child />}
-              {depth > 0 && <AddNodeButton editor={faceEditor} node={node} child={false} />}
-            </>
-          )}
-          {c.drop?.id === node.id && (
-            <span className="mw-drop-label">
-              {c.t(
-                c.drop.zone === 'before'
-                  ? 'dropBefore'
-                  : c.drop.zone === 'after'
-                    ? 'dropAfter'
-                    : 'dropInside',
+              {depth > 0 && sibling > 0 && (
+                <AddNodeButton editor={faceEditor} node={node} child={false} />
               )}
-            </span>
+            </>
           )}
         </div>
       );
-      cache.set(node, { left, top, w, h, element });
+      cache.set(node, { left, top, w, h, selected, child, sibling, owners, element });
       return element;
     };
   }, [
     c.cardSource,
+    c.nodeStatusKey,
+    c.progress,
+    c.navigation.counts,
     c.visible,
     c.navigation.editorWidth,
-    c.selection,
-    handleId,
     c.labels,
     c.locked,
     c.busy,
     c.recovery,
-    c.drop,
     c.language,
     c.profile.type,
     c.navigation.hideLabels,
@@ -416,30 +459,60 @@ export function MindMapView({
   const cards = useMemo(
     () =>
       layout &&
-      Array.from(branches, ([id, rows]) => (
-        <div key={id} data-map-branch={id} style={{ left: rows[0].x, top: rows[0].y }}>
-          {rows.map((row) => renderCard(row, rows[0], layout.cards.get(row.node.id)!))}
-        </div>
-      )),
-    [branches, layout, renderCard],
+      Array.from(branches, ([id, rows]) => {
+        // A real group extent lets the browser skip an entire off-screen chapter while
+        // keeping its text searchable, its buttons focusable, and its scroll coordinates valid.
+        let x = rows[0].x,
+          y = rows[0].y,
+          right = x,
+          bottom = y;
+        for (const row of rows) {
+          x = Math.min(x, row.x);
+          y = Math.min(y, row.y);
+          right = Math.max(right, row.x + row.w);
+          bottom = Math.max(bottom, row.y + row.h);
+        }
+        return (
+          <div
+            key={id}
+            data-map-branch={id}
+            style={{ translate: `${x}px ${y}px`, width: right - x, height: bottom - y }}
+          >
+            <div className="mw-branch-lines" data-branch-edges={id} aria-hidden="true">
+              <svg
+                className="mw-connections"
+                width={right - x}
+                height={bottom - y}
+                viewBox={`${x - rows[0].x} ${y - rows[0].y} ${right - x} ${bottom - y}`}
+              >
+                {edges.local.get(id)}
+              </svg>
+            </div>
+            {rows.map((row) => renderCard(row, { x, y }, layout.cards.get(row.node.id)!))}
+          </div>
+        );
+      }),
+    [branches, layout, edges, renderCard, c.selection, c.targets.byNode, c.zoom],
   );
-  if (!layout) return null;
+  const extent = c.navigation.extent;
+  if (!layout || !extent) return null;
   return (
     <div
       className="mw-map-wrap"
       data-arrangement={c.navigation.arrangement}
-      data-dense={layout.nodes.length > mapTokens.denseAbove}
+      data-dense={dense}
       data-narrow={c.navigation.editorWidth < breakpoints.narrow}
       data-hide-labels={c.navigation.hideLabels}
     >
       <MapControls editor={c} />
       <div className="mw-map-tools">
+        <FoldLevels editor={c} />
         <LayoutSelect editor={c} />
         <Icon name="down" />
       </div>
       <div
         className="mw-map"
-        ref={c.board}
+        ref={c.navigation.attachBoard}
         onDoubleClick={(e) => {
           if (!(e.target as HTMLElement).closest('.mw-node')) c.center();
         }}
@@ -451,30 +524,29 @@ export function MindMapView({
           style={{
             width:
               2 * c.navigation.size.width +
-              Math.max(c.navigation.size.width, layout.width * c.zoom),
+              Math.max(c.navigation.size.width, extent.width * c.zoom),
             height:
               2 * c.navigation.size.height +
-              Math.max(c.navigation.size.height, layout.height * c.zoom),
+              Math.max(c.navigation.size.height, extent.height * c.zoom),
           }}
         >
           <div
             className="mw-canvas"
             style={{
-              width: layout.width,
-              height: layout.height,
+              width: extent.width,
+              height: extent.height,
               transform: `translate(${c.navigation.offset.x}px,${c.navigation.offset.y}px) scale(${c.zoom})`,
             }}
           >
-            <svg
-              className="mw-connections"
-              width={layout.width}
-              height={layout.height}
-              aria-hidden="true"
-            >
-              {edges}
-            </svg>
-            {cards}
-            <ExitGhosts setter={ghosts} />
+            <div className="mw-map-plane">
+              {halos}
+              <div className="mw-trunks" aria-hidden="true">
+                <svg className="mw-connections" width={extent.width} height={extent.height}>
+                  {edges.trunks}
+                </svg>
+              </div>
+              {cards}
+            </div>
           </div>
           <div ref={marquee} className="mw-selection-box" hidden aria-hidden="true" />
         </div>
@@ -483,35 +555,6 @@ export function MindMapView({
         <MapEditCard key={c.inlineEdit.id} editor={c} />
       )}
     </div>
-  );
-}
-// Updating the temporary exit layer must not rerender hundreds of surviving cards.
-function ExitGhosts({
-  setter,
-}: {
-  setter: React.MutableRefObject<React.Dispatch<React.SetStateAction<LayoutNode[]>> | null>;
-}) {
-  const [leaving, setLeaving] = useState<LayoutNode[]>([]);
-  useLayoutEffect(() => {
-    setter.current = setLeaving;
-    return () => {
-      setter.current = null;
-    };
-  }, [setter]);
-  return (
-    <>
-      {leaving.map(({ node, x, y, w, h, depth }) => (
-        <div
-          key={`exit-${node.id}`}
-          className="mw-node mw-node-leaving"
-          aria-hidden="true"
-          data-depth={Math.min(depth, 3)}
-          style={{ left: x, top: y, width: w, height: h }}
-        >
-          <span className="mw-title-text">{node.title}</span>
-        </div>
-      ))}
-    </>
   );
 }
 /** Outside the canvas and drawer flow: zoom controls have a fixed, unoccluded slot. */

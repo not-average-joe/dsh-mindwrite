@@ -1,6 +1,6 @@
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import { breakpoints } from '../../style-tokens.ts';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import type { MindNode } from '../../model.ts';
 import type { WithEditor } from './toolbar.tsx';
 import { Icon } from './Icon.tsx';
@@ -8,21 +8,10 @@ import { composing } from '../keyboard.ts';
 
 export function ChapterDirectory({ editor: c }: WithEditor) {
   const [panel, setPanel] = useState<string>();
-  const nav = useRef<HTMLElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const chapters = c.snapshot?.root.children.filter((n) => n.kind !== 'preamble') ?? [];
   const active = chapters.find((chapter) => chapter.id === panel);
   const wide = c.navigation.editorWidth >= breakpoints.wide;
-  useEffect(() => {
-    if (!panel) return;
-    function outside(event: PointerEvent) {
-      if (!nav.current?.contains(event.target as Node)) setPanel(undefined);
-    }
-    document.addEventListener('pointerdown', outside);
-    return () => {
-      document.removeEventListener('pointerdown', outside);
-    };
-  }, [panel]);
   function choose(chapter: MindNode) {
     c.navigation.expandChapter(chapter.id);
     setPanel(!wide && chapter.children.length ? chapter.id : undefined);
@@ -37,7 +26,7 @@ export function ChapterDirectory({ editor: c }: WithEditor) {
           aria-label={c.profile.legacy ? undefined : numbered?.heading}
           onClick={() => {
             setPanel(undefined);
-            c.focusNode(article.id);
+            c.focusNode(article.id, true);
           }}
         >
           {c.profile.legacy ? (
@@ -55,7 +44,6 @@ export function ChapterDirectory({ editor: c }: WithEditor) {
   return (
     <nav
       className="mw-directory"
-      ref={nav}
       aria-label={c.t('chapterIndex')}
       onKeyDown={(event) => {
         if (!panel || event.key !== 'Escape' || composing(event.nativeEvent)) return;
@@ -83,7 +71,14 @@ export function ChapterDirectory({ editor: c }: WithEditor) {
       </Button>
       {panel && (
         <>
-          <div className="mw-directory-scrim" onClick={() => setPanel(undefined)} />
+          <div
+            className="mw-directory-scrim"
+            aria-hidden="true"
+            onClick={() => {
+              setPanel(undefined);
+              trigger.current?.focus({ preventScroll: true });
+            }}
+          />
           <div className="mw-chapter-popover" role="dialog" aria-label={c.t('contents')}>
             {active && !wide ? (
               <>

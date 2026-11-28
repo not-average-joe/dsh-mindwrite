@@ -1,110 +1,12 @@
-import React, { useEffect, useId, useRef } from 'react';
-import { breakpoints } from '../../style-tokens.ts';
+import React, { useEffect, useLayoutEffect, useRef } from 'react';
 import { Button, Pill } from '@deepseek-ai/dsh-client-ui-primitives';
 import { composing, modifierKey } from '../keyboard.ts';
-import { actionTargetIds, polishAction, writingActions } from '../instruction.ts';
 import { DocumentProfile } from './DocumentProfile.tsx';
-import { profileLabel } from '../../document-profile.ts';
+import { documentTypes, profileLabel } from '../../document-profile.ts';
 import { Icon, type IconName } from './Icon.tsx';
 import { ChapterDirectory } from './ChapterDirectory.tsx';
 import { ChapterSelection } from './ChapterSelection.tsx';
-import { ActionButton, InstructionForm, SelectionChips, type WithEditor } from './toolbar.tsx';
-
-const presetIcons = {
-  polishHint: 'ai',
-  elaborateHint: 'body',
-  shortenHint: 'shorten',
-  formalHint: 'briefcase',
-  conversationalHint: 'question',
-  continueHint: 'edit',
-} as const;
-
-function WritingMenu({
-  editor: c,
-  close,
-  focusInput,
-}: WithEditor & { close: () => void; focusInput: boolean }) {
-  const regulation = c.profile.type === 'regulation';
-  const lead = c.targets.leadId;
-  const presetGroupId = useId();
-  return (
-    <div
-      role="dialog"
-      aria-label={c.t('polish')}
-      className="mw-writing-actions"
-      onKeyDown={(event) => {
-        if (
-          !composing(event.nativeEvent) &&
-          event.key === 'Escape' &&
-          !event.altKey &&
-          !event.ctrlKey &&
-          !event.metaKey &&
-          !event.shiftKey
-        ) {
-          event.stopPropagation();
-          event.preventDefault();
-          close();
-        }
-      }}
-    >
-      <div className="mw-writing-heading">
-        <Icon name="ai" />
-        <strong>{c.t('polish')}</strong>
-        <button
-          className="mw-ghost"
-          autoFocus={!focusInput}
-          onClick={close}
-          aria-label={c.t('close')}
-        >
-          <Icon name="close" />
-        </button>
-      </div>
-      <div className="mw-scope-chips" tabIndex={0}>
-        <SelectionChips editor={c} />
-        {lead && (
-          <span
-            className="mw-target-chip mw-lead-chip"
-            title={c.targetLine('leadNames', c.targets.bodyIds)}
-          >
-            {c.targetLine(
-              'writingLead',
-              [lead],
-              actionTargetIds(c.targets, 'polish', polishAction).length,
-            )}
-          </span>
-        )}
-      </div>
-      <div className="mw-preset-grid">
-        {(regulation ? [polishAction] : writingActions).map((action) => {
-          const label = regulation
-            ? c.t('menuPolish')
-            : c.language.startsWith('zh')
-              ? action.zh
-              : action.en;
-          const hintId = presetGroupId + '-' + action.hint;
-          return (
-            <button
-              key={action.en}
-              aria-label={label}
-              aria-describedby={hintId}
-              disabled={c.busy || c.locked}
-              onClick={() =>
-                void c.perform(() => (regulation ? c.ai('polish') : c.ai('polish', { action })))
-              }
-            >
-              <Icon name={presetIcons[action.hint]} />
-              <span>
-                <strong>{label}</strong>
-                <small id={hintId}>{c.t(action.hint)}</small>
-              </span>
-            </button>
-          );
-        })}
-      </div>
-      <InstructionForm editor={c} focusInput={focusInput} />
-    </div>
-  );
-}
+import { ActionButton, type WithEditor } from './toolbar.tsx';
 
 const moreIcons = {
   actions: 'selection',
@@ -132,10 +34,18 @@ function MenuAction(
     shortcut?: string;
   },
 ) {
-  const { shortcut, ...button } = props;
+  const { shortcut, action, ...button } = props;
+  const run =
+    props.label === 'settings'
+      ? action
+      : () => {
+          props.editor.commitSuspendedTitleEdit();
+          return action();
+        };
   return (
     <ActionButton
       {...button}
+      action={run}
       icon={
         <>
           <Icon name={moreIcons[props.label]} />
@@ -147,14 +57,24 @@ function MenuAction(
   );
 }
 
-export function CompactToolbar({ editor: c }: WithEditor) {
+export function CompactToolbar({
+  editor: c,
+  onFocusDock,
+}: WithEditor & { onFocusDock: () => void }) {
   const header = useRef<HTMLElement>(null);
+  const moreMenu = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (c.menu) moreMenu.current?.focus?.({ preventScroll: true });
+  }, [c.menu]);
   useEffect(() => {
-    if (!c.menu && c.drawer !== 'profile' && c.drawer !== 'writing-actions') return;
+    if (!c.menu && c.drawer !== 'profile') return;
     const close = (event: PointerEvent) => {
       if (!header.current?.contains(event.target as Node)) {
+        const wasMenu = c.menu;
         c.setMenu(false);
-        if (c.drawer === 'profile' || c.drawer === 'writing-actions') c.openDrawer(null);
+        if (wasMenu && !(event.target as HTMLElement | null)?.closest?.('.mw-title-input'))
+          c.commitSuspendedTitleEdit();
+        if (c.drawer === 'profile') c.openDrawer(null);
       }
     };
     document.addEventListener('pointerdown', close);
@@ -163,31 +83,8 @@ export function CompactToolbar({ editor: c }: WithEditor) {
   const files = new Map(c.files.map((file) => [file.path, file.title]));
   if (c.snapshot) files.set(c.snapshot.path, c.snapshot.root.title);
   const hasContent = c.navigation.hasContent;
-  const aiButton = useRef<HTMLButtonElement>(null);
   const moreButton = useRef<HTMLButtonElement>(null);
-  const reasonId = useId();
-  const opener = useRef('');
   const mod = modifierKey();
-  const reason = c.locked
-    ? c.t('processing')
-    : c.busy
-      ? c.t('saving')
-      : c.aiReviewCount
-        ? ''
-        : !hasContent
-          ? c.t('createBeforeAi')
-          : c.view === 'preview'
-            ? c.t('quoteBeforeAi')
-            : !c.targets.ids.length
-              ? c.t('selectBeforeAi')
-              : '';
-  const aiLabel = c.aiReviewCount
-    ? c.t('pendingAi').replace('{n}', String(c.aiReviewCount))
-    : !c.targets.ids.length
-      ? c.t('polish')
-      : c
-          .t(c.navigation.editorWidth < breakpoints.compact ? 'compactAi' : 'selectedAi')
-          .replace('{n}', String(c.targets.ids.length));
   return (
     <header className="mw-topbar" ref={header}>
       <div className="mw-topbar-main">
@@ -217,85 +114,72 @@ export function CompactToolbar({ editor: c }: WithEditor) {
           </select>
         </span>
         {c.snapshot && (
-          <Pill
-            className="mw-profile-tag"
-            aria-label={c.t('documentProfile')}
-            aria-expanded={c.drawer === 'profile'}
-            disabled={c.locked}
-            onClick={() => c.openDrawer(c.drawer === 'profile' ? null : 'profile')}
-          >
-            {profileLabel(
-              c.profile.type,
-              c.snapshot.root.title,
-              c.language.startsWith('zh') ? 'zh' : 'en',
-            )}
-            <span className="mw-scheme-label">
-              {' '}
-              ·{' '}
-              {c.scheme === 'none'
-                ? c.t('none')
-                : c.scheme === 'heading'
-                  ? '一、（一）'
-                  : c.scheme === 'decimal'
-                    ? '1 / 1.1'
-                    : c.t('chapterArticle')}
-            </span>
-          </Pill>
+          <span className="mw-profile-switch">
+            <select
+              aria-label={c.t('documentType')}
+              title={c.t('sameNumbering')}
+              value={c.profile.type}
+              disabled={c.busy || c.locked}
+              onChange={(e) => {
+                const type = documentTypes.find((t) => t === e.target.value);
+                if (type)
+                  void c.perform(async () => {
+                    await c.setDocumentProfile(type, c.scheme, c.pageStyle);
+                    c.setNotice(c.t('sameNumbering'));
+                  });
+              }}
+            >
+              {documentTypes.map((t) => (
+                <option key={t} value={t}>
+                  {profileLabel(
+                    t,
+                    c.snapshot!.root.title,
+                    c.language.startsWith('zh') ? 'zh' : 'en',
+                  )}
+                </option>
+              ))}
+            </select>
+            <Pill
+              className="mw-profile-tag"
+              aria-label={c.t('documentProfile')}
+              title={c.t('documentProfile')}
+              aria-expanded={c.drawer === 'profile'}
+              disabled={c.locked}
+              onClick={() => c.openDrawer(c.drawer === 'profile' ? null : 'profile')}
+            >
+              <Icon name="down" />
+              <span className="mw-scheme-label">
+                {' '}
+                ·{' '}
+                {c.scheme === 'none'
+                  ? c.t('none')
+                  : c.scheme === 'heading'
+                    ? '一、（一）'
+                    : c.scheme === 'decimal'
+                      ? '1 / 1.1'
+                      : c.t('chapterArticle')}
+              </span>
+            </Pill>
+          </span>
         )}
         {c.snapshot && c.drawer === 'profile' && (
           <DocumentProfile editor={c} key={c.snapshot.path} />
         )}
-        <div className="mw-ai-control">
-          <Button
-            variant="primary"
-            size="sm"
-            ref={aiButton}
-            onPointerDown={(event) => {
-              opener.current = event.pointerType;
-            }}
-            onKeyDown={() => {
-              opener.current = 'keyboard';
-            }}
-            className="mw-primary"
-            type="button"
-            aria-disabled={!!reason}
-            aria-describedby={reason ? reasonId : undefined}
-            aria-haspopup="dialog"
-            aria-expanded={
-              c.aiReviewCount ? c.drawer === 'ai-review' : c.drawer === 'writing-actions'
-            }
-            onClick={(event) => {
-              if (reason) {
-                event.currentTarget.focus();
-                return;
-              }
-              if (c.aiReviewCount) c.openDrawer('ai-review');
-              else c.openDrawer(c.drawer === 'writing-actions' ? null : 'writing-actions');
-            }}
-          >
-            {aiLabel}
-          </Button>
-          {reason && (
-            <span role="tooltip" id={reasonId} className="mw-ai-reason">
-              {reason}
-            </span>
-          )}
-        </div>
-        {c.drawer === 'writing-actions' && !c.aiReviewCount && !!c.targets.ids.length && (
-          <WritingMenu
-            key={c.targets.key}
-            focusInput={
-              opener.current === 'keyboard' ||
-              (opener.current !== 'touch' &&
-                opener.current !== 'pen' &&
-                !matchMedia('(pointer: coarse)').matches)
-            }
-            editor={c}
-            close={() => {
-              c.openDrawer(null);
-              aiButton.current?.focus();
-            }}
-          />
+        {(c.locked || c.aiReviewCount > 0) && (
+          <button type="button" className="mw-top-status" onClick={onFocusDock}>
+            {c.locked
+              ? [
+                  c.t('busyState'),
+                  c.progress &&
+                    c.progress.batch.entries.length +
+                      c.progress.unchanged.length +
+                      '/' +
+                      c.activeIds.length,
+                ]
+                  .filter(Boolean)
+                  .join(' ')
+              : c.t('pendingAi').replace('{n}', String(c.aiReviewCount))}
+          </button>
         )}
         <Button
           variant="ghost"
@@ -319,7 +203,15 @@ export function CompactToolbar({ editor: c }: WithEditor) {
           aria-label={c.t('more')}
           title={c.t('more')}
           aria-expanded={c.menu}
-          onClick={() => c.setMenu(!c.menu)}
+          onPointerDown={() => {
+            if (!c.menu) c.captureTitleEdit();
+          }}
+          onClick={() => {
+            if (c.menu) {
+              c.setMenu(false);
+              c.restoreTitleEdit();
+            } else c.setMenu(true);
+          }}
         >
           <Icon name="more" />
         </Button>
@@ -333,9 +225,10 @@ export function CompactToolbar({ editor: c }: WithEditor) {
               disabled={!hasContent && !(view === 'preview' && c.aiReviewCount)}
               onClick={() =>
                 void c.perform(async () => {
+                  c.commitSuspendedTitleEdit();
                   await c.flush();
                   c.setView(view);
-                  c.openDrawer(null);
+                  if (c.drawer !== 'ai-review') c.openDrawer(null);
                 })
               }
             >
@@ -344,9 +237,7 @@ export function CompactToolbar({ editor: c }: WithEditor) {
           ))}
         </nav>
         <ChapterDirectory key={c.snapshot?.id} editor={c} />
-        {c.snapshot && c.view !== 'preview' && (
-          <ChapterSelection key={c.snapshot?.path} editor={c} />
-        )}
+        {c.snapshot && <ChapterSelection key={c.snapshot?.path} editor={c} />}
         <Button
           variant="ghost"
           size="sm"
@@ -360,7 +251,40 @@ export function CompactToolbar({ editor: c }: WithEditor) {
         </Button>
       </div>
       {c.menu && (
-        <div className="mw-more-menu" role="dialog" aria-label={c.t('more')}>
+        <div
+          className="mw-more-menu"
+          role="dialog"
+          aria-label={c.t('more')}
+          ref={moreMenu}
+          tabIndex={-1}
+          onKeyDown={(e) => {
+            if (composing(e.nativeEvent)) return;
+            if (e.key === 'Escape') {
+              e.stopPropagation();
+              e.preventDefault();
+              c.setMenu(false);
+              if (!c.restoreTitleEdit()) moreButton.current?.focus?.({ preventScroll: true });
+            } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+              const items = [
+                ...(moreMenu.current?.querySelectorAll<HTMLElement>(
+                  'button:not(:disabled), summary',
+                ) ?? []),
+              ].filter((el) => el.tagName === 'SUMMARY' || !el.closest('details:not([open])'));
+              if (!items.length) return;
+              e.stopPropagation();
+              e.preventDefault();
+              const idx = items.indexOf(document.activeElement as HTMLElement);
+              const step = e.key === 'ArrowDown' ? 1 : -1;
+              const next =
+                idx < 0
+                  ? step > 0
+                    ? 0
+                    : items.length - 1
+                  : (idx + step + items.length) % items.length;
+              items[next].focus({ preventScroll: true });
+            }
+          }}
+        >
           {c.snapshot && (
             <div role="group">
               <MenuAction
@@ -451,8 +375,10 @@ export function CompactToolbar({ editor: c }: WithEditor) {
                       label={c.navigation.focused ? 'allChapters' : 'focusChapter'}
                       action={() => {
                         const next = c.navigation.focused ? 'all' : 'chapter';
-                        if (next === 'chapter' && c.navigation.chapter)
+                        if (next === 'chapter' && c.navigation.chapter) {
+                          c.navigation.expandChapter(c.navigation.chapter);
                           c.focusNode(c.navigation.chapter);
+                        }
                         c.navigation.setFocusMode(next);
                         c.setMenu(false);
                       }}

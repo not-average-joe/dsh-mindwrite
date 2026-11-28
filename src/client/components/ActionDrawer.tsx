@@ -2,7 +2,7 @@ import type { Expansion } from '../../model.ts';
 import { Icon } from './Icon.tsx';
 import React from 'react';
 import { ActionButton, EditToolbar, TargetNames, type WithEditor } from './toolbar.tsx';
-export function ActionDrawer({ editor: c }: WithEditor) {
+export function ActionDrawer({ editor: c, openWriting }: WithEditor & { openWriting: () => void }) {
   if (c.drawer !== 'actions') return null;
   return (
     <aside className="mw-drawer mw-actions-drawer" aria-label={c.t('actions')}>
@@ -15,21 +15,12 @@ export function ActionDrawer({ editor: c }: WithEditor) {
       <div className="mw-drawer-content">
         <EditToolbar editor={c} />
         <TargetNames editor={c} />
-        <input
-          aria-label={c.t('instruction')}
-          placeholder={c.t('instructionHint')}
-          value={c.instruction}
-          onChange={(event) => c.setInstruction(event.target.value)}
-        />
-        <p className="mw-instruction-preview">
-          {c.t('usingInstruction')}：{c.instruction || c.t('defaultInstruction')}
-        </p>
         <div className="mw-drawer-actions">
           <ActionButton
             editor={c}
-            label="runInstruction"
-            disabled={c.locked || !c.targets.ids.length}
-            action={() => c.ai('polish')}
+            label="nativeActions"
+            disabled={c.locked || c.chatOnlySelection || !c.targets.bodyIds.length}
+            action={openWriting}
           />
           <ActionButton
             editor={c}

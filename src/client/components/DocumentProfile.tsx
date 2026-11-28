@@ -88,6 +88,9 @@ export function DocumentProfile({ editor: c }: WithEditor) {
             </button>
           ))}
         </div>
+        {type !== c.profile.type && scheme === c.scheme && (
+          <small role="status">{c.t('sameNumbering')}</small>
+        )}
         {usePreset && scheme !== authorScheme && (
           <div className="mw-import-counts" role="status">
             <p>

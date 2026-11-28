@@ -20,17 +20,21 @@ function SelectionChoices({ editor: c }: WithEditor) {
             aria-label={onHeading ? c.targetName(node.id) : undefined}
             value={node.id}
             checked={checked}
-            onChange={() =>
-              c.replaceSelection(
-                checked ? c.selection.filter((id) => id !== node.id) : [...c.selection, node.id],
-                true,
-              )
-            }
+            onChange={() => {
+              const next = checked
+                ? c.navigation.items.filter(
+                    (item) =>
+                      item.nodeId !== node.id || item.paragraph !== undefined || item.reviewBatch,
+                  )
+                : [...c.navigation.items, c.pickScope(node.id)];
+              c.chooseItems(next);
+              if (next.length && c.navigation.hasContent) c.onboarding.offer('selection', true);
+            }}
           />
           <Icon name="check" />
         </span>
         {!onHeading && <span>{c.targetName(node.id)}</span>}
-        {!visible.has(node.id) && <small>{c.t('hiddenByFold')}</small>}
+        {c.view !== 'preview' && !visible.has(node.id) && <small>{c.t('hiddenByFold')}</small>}
       </label>
     );
   }
@@ -139,7 +143,7 @@ export function ChapterSelection({ editor: c }: WithEditor) {
           <div className="mw-pick-heading">
             <strong>{c.t('pickByChapter')}</strong>
             <span role="status">
-              {c.t('selectionCount').replace('{n}', String(c.targets.ids.length))}
+              {c.t('selectionCount').replace('{n}', String(c.navigation.items.length))}
             </span>
             <button autoFocus aria-label={c.t('close')} onClick={close}>
               <Icon name="close" />
@@ -148,9 +152,9 @@ export function ChapterSelection({ editor: c }: WithEditor) {
           <SelectionChoices editor={c} />
           <div className="mw-pick-actions">
             <button
-              aria-disabled={!c.targets.ids.length}
+              aria-disabled={!c.navigation.items.length}
               onClick={() => {
-                if (c.targets.ids.length) c.clearSelection();
+                if (c.navigation.items.length) c.clearSelection();
               }}
             >
               {c.t('clearTreeSelection')}

@@ -15,6 +15,8 @@ import {
   type SourceNumber,
 } from './metadata.ts';
 
+export const maxNodeDepth = 20;
+
 export interface MindNode {
   id: string;
   title: string;
@@ -86,6 +88,9 @@ export interface MindDocument extends ProfileFields {
   historyLimited?: boolean;
   sourceRoot?: MindNode;
   lastAdoption?: Adoption;
+  additionalAdoptions?: Adoption[];
+  /** Pending suggestions for these nodes follow the node through deletion, undo and redo. */
+  deletedReviewTargets?: string[];
   backupReceipt?: BackupReceipt;
   backupReceipt073?: BackupReceipt;
   backupReceiptHistory073?: BackupReceipt[];
@@ -96,6 +101,14 @@ export interface Scope {
   revisions?: RevisionTarget[];
   revisionToken?: string;
   quoteMessage?: string;
+  references?: {
+    access: string;
+    label: string;
+    title: string;
+    body: string;
+    providedCharacters?: number;
+    totalCharacters?: number;
+  }[];
   paragraphs?: ParagraphGrant[];
   expansion?: Expansion;
   sessionId: string;
@@ -211,6 +224,22 @@ export function flatten(
   walk(root, 0, '0');
   return rows;
 }
+/** Rows are in document order. A selected subtree travels with its highest selected ancestor. */
+export function selectedRoots(rows: ReturnType<typeof flatten>, ids: Set<string>) {
+  let selectedDepth = Infinity;
+  return rows.filter(({ node, depth }) => {
+    if (depth > selectedDepth) return false;
+    const selected = ids.has(node.id);
+    selectedDepth = selected ? depth : Infinity;
+    return selected;
+  });
+}
+export interface DeletionReceipt {
+  group: string;
+  nodeCount: number;
+  parentId: string;
+  pendingCount: number;
+}
 export function find(root: MindNode, id: string): MindNode {
   const row = flatten(root).find((r) => r.node.id === id);
   if (!row) throw new MindError('NOT_FOUND', `找不到节点 ${id}`);
@@ -221,7 +250,8 @@ export function validateRoot(root: MindNode): void {
   let count = 0;
   let chars = 0;
   function visit(n: MindNode, depth: number) {
-    if (depth > 20 || ++count > 3000) throw new MindError('LIMIT', '文档最多 3000 节点、20 层');
+    if (depth > maxNodeDepth || ++count > 3000)
+      throw new MindError('LIMIT', '文档最多 3000 节点、20 层');
     if (
       !n ||
       typeof n.id !== 'string' ||
@@ -277,8 +307,11 @@ export function parseDocument(text: string): MindDocument {
   // 0.6 review entries describe edits already in the tree. Keep that tree and its
   // undo history, retire only the post-write bookkeeping on the next real save.
   delete (d as MindDocument & { aiReviews?: unknown }).aiReviews;
-  if (d.lastAdoption)
-    z.object({ batchId: z.string(), ids: z.array(z.string()).max(3000) }).parse(d.lastAdoption);
+  const adoption = z.object({ batchId: z.string(), ids: z.array(z.string()).max(3000) });
+  if (d.lastAdoption) adoption.parse(d.lastAdoption);
+  if (d.additionalAdoptions) z.array(adoption).parse(d.additionalAdoptions);
+  if (d.deletedReviewTargets !== undefined)
+    z.array(z.string().min(1)).parse(d.deletedReviewTargets);
   if (d.expansionDefault) z.enum(['one', 'articles', 'unlimited']).parse(d.expansionDefault);
   if (d.importReport) importReportSchema.parse(d.importReport);
   if (d.importNumbering !== undefined) importNumberingSchema.parse(d.importNumbering);
@@ -315,14 +348,31 @@ export function checkScope(scope: Scope, operations: Operation[]): void {
       );
   }
 }
+export function foldUpdate(op: Operation) {
+  return (
+    op.type === 'update' &&
+    typeof op.collapsed === 'boolean' &&
+    op.title === undefined &&
+    op.body === undefined &&
+    op.note === undefined
+  );
+}
 /** Apply a complete batch to a copy, so any rejection leaves the source unchanged. */
 export function applyOperations(root: MindNode, input: Operation[], scope?: Scope): MindNode {
-  const operations = z.array(operationSchema).min(1).max(1000).parse(input);
+  const folding = Array.isArray(input) && input.every((op) => op && foldUpdate(op));
+  const movingOrDeleting =
+    Array.isArray(input) && input.every((op) => op?.type === 'move' || op?.type === 'delete');
+  const operations = z
+    .array(operationSchema)
+    .min(1)
+    .max(folding || movingOrDeleting ? 3000 : 1000)
+    .parse(input);
   if (scope) checkScope(scope, operations);
   const next = structuredClone(root);
+  const foldNodes = folding ? new Map(flatten(next).map(({ node }) => [node.id, node])) : undefined;
   for (const op of operations) {
     if (op.type === 'update') {
-      const n = find(next, op.id);
+      const n = foldNodes?.get(op.id) ?? find(next, op.id);
       if (op.title !== undefined && op.title !== n.title) {
         n.title = op.title;
         delete n.wordTitlePrefix;

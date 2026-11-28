@@ -1,5 +1,20 @@
 import { styleTokens } from '../style-tokens.ts';
 import { flatten, type MindNode } from '../model.ts';
+import type { NumberedTitle } from '../numbering.ts';
+import type { Numbering } from '../format.ts';
+/** Return the span only when the entire selection forms a contiguous run of siblings. */
+export function siblingBlock(rows: ReturnType<typeof flatten>, ids: string[]) {
+  const parent = rows.find((r) => r.node.id === ids[0])?.parent;
+  if (!parent) return;
+  const selected = new Set(ids);
+  const first = parent.children.findIndex((n) => selected.has(n.id));
+  const last = first + selected.size - 1;
+  if (
+    last < parent.children.length &&
+    parent.children.slice(first, last + 1).every((n) => selected.has(n.id))
+  )
+    return { parent, first, last };
+}
 export function ancestors(root: MindNode, id: string): MindNode[] {
   if (root.id === id) return [root];
   for (const child of root.children) {
@@ -7,6 +22,23 @@ export function ancestors(root: MindNode, id: string): MindNode[] {
     if (chain.length) return [root, ...chain];
   }
   return [];
+}
+/** Use the manuscript's printed numbers when naming a selection outside its chapter. */
+export function scopeNumber(
+  root: MindNode,
+  headings: ReadonlyMap<string, NumberedTitle>,
+  id: string,
+  scheme: Numbering,
+) {
+  const heading = headings.get(id);
+  const prefix = heading?.prefix.trim() ?? '';
+  if (!heading || !prefix || scheme !== 'official' || heading.depth < 2) return prefix;
+  return (
+    ancestors(root, id)
+      .slice(1, -1)
+      .map((n) => headings.get(n.id)?.prefix.trim() || n.title)
+      .join('') + prefix
+  );
 }
 /** View-only projection: focusing and searching never change the saved document. */
 export function projectTree(
@@ -17,11 +49,7 @@ export function projectTree(
   function walk(node: MindNode, depth: number, focused: boolean): MindNode {
     const current = focused || node.id === chapterId;
     const collapsed =
-      depth === 0 && chapterId
-        ? (folds.get(node.id) ?? false)
-        : depth === 1 && chapterId && !current
-          ? true
-          : (folds.get(node.id) ?? (current ? false : node.collapsed));
+      depth === 1 && chapterId && !current ? true : (folds.get(node.id) ?? node.collapsed);
     return {
       ...node,
       collapsed: !!collapsed,

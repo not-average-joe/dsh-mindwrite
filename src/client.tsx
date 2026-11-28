@@ -10,8 +10,11 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import type {} from '@deepseek-ai/dsh-client-locale/client';
 import { zh, en } from './locales.ts';
+import { bindSessionChat } from './client/session-chat-host.ts';
+import { createWritingBridge, ConversationActions } from './client/components/WritingActions.tsx';
 import { Editor } from './client/Editor.tsx';
 import { documentKey, type Request, type State } from './client/types.ts';
+import type { ProjectedCards } from './client/quote-draft.ts';
 import css from './style.css';
 import { registerIntegrityNotice } from './client/integrity-notice.tsx';
 
@@ -31,6 +34,28 @@ export const inject = [
   'conversation',
 ];
 export function apply(ctx: Context & { connection: ConnectionHandle }) {
+  const projectedCards: ProjectedCards = new Map();
+  const writingBridge = createWritingBridge();
+  ctx.effect(() =>
+    ctx.slots.inject('conversation.input.dock', () =>
+      ctx.slots.register(
+        { name: 'conversation.input.dock', id: 'mindwrite-writing', order: 10 },
+        ({ sessionId }: { sessionId: SessionId }) => (
+          <ConversationActions bridge={writingBridge} sessionId={sessionId} />
+        ),
+      ),
+    ),
+  );
+  function appendInstruction(id: string, prompt: string) {
+    const sessionId = id as SessionId;
+    const binding = ctx.sessions.binding(sessionId);
+    const input = ctx.sessions.scope(sessionId)?.get('conversation')?.input;
+    if (!binding || !input || ctx.sidebarRight.mounted.getSnapshot() !== id) return false;
+    return (
+      input.requestDraftInitialization?.(binding, { prompt, whenDraftExists: 'append' }) ===
+      'applied'
+    );
+  }
   registerIntegrityNotice(ctx);
   ctx.effect(() => ctx.uiConversation.userText.register(sentQuoteRule));
   ctx.effect(() =>
@@ -83,6 +108,18 @@ export function apply(ctx: Context & { connection: ConnectionHandle }) {
       });
     return result.value as T;
   };
+  const sessionInput = (id: string) => {
+    const scope = ctx.sessions.scope(id as SessionId);
+    return scope?.get('conversation')?.input.for(scope);
+  };
+  const readComposer = (id: string) => {
+    const input = sessionInput(id);
+    // rc.3 exposes the semantic snapshot on the retained facade.
+    if (!input || !('draftSnapshot' in input)) return;
+    const snapshot = input.draftSnapshot as DraftSnapshot | undefined;
+    if (snapshot && Array.isArray(snapshot.references))
+      return { state: input.state.getSnapshot(), document: snapshot };
+  };
   ctx.effect(() =>
     ctx.slots.inject('sidebar.right.pane.tab', () =>
       ctx.slots.register(
@@ -91,19 +128,34 @@ export function apply(ctx: Context & { connection: ConnectionHandle }) {
           key: id,
           inject: () => ({
             request,
-            readInput: (sessionId: string) => {
-              const scope = ctx.sessions.scope(sessionId as SessionId);
-              return scope?.get('conversation')?.input.for(scope).state.getSnapshot();
+            bindSessionChat: (sessionId: string) => bindSessionChat(ctx, sessionId),
+            readInput: (sessionId: string) => sessionInput(sessionId)?.state.getSnapshot(),
+            readComposer,
+            observeRunning(id: string, notify: (running: boolean) => void) {
+              const status = ctx.get('uiSession')?.sessionStatus;
+              if (!status) return;
+              const emit = () =>
+                notify(status.getSnapshot().get(id as SessionId)?.running === true);
+              const off = status.subscribe(emit);
+              emit();
+              return off;
             },
-            readComposer: (sessionId: string) => {
-              const scope = ctx.sessions.scope(sessionId as SessionId);
-              const input = scope?.get('conversation')?.input.for(scope);
-              // rc.3 exposes the semantic snapshot on the retained facade. Reading it
-              // preserves other plugins' chips when removing ours with public TokenSpan edits.
-              if (!input || !('draftSnapshot' in input)) return;
-              const snapshot = input.draftSnapshot as DraftSnapshot | undefined;
-              if (snapshot && Array.isArray(snapshot.references))
-                return { state: input.state.getSnapshot(), document: snapshot };
+            writingBridge,
+            appendInstruction,
+            projectedCards,
+            observeComposer: (
+              id: string,
+              notify: (draft?: ReturnType<typeof readComposer>) => void,
+            ) => {
+              const mounted = ctx.sidebarRight.mounted;
+              const emit = () =>
+                notify(mounted.getSnapshot() === id ? readComposer(id) : undefined);
+              const offInput = sessionInput(id)?.state.subscribe(emit);
+              const offSession = mounted.subscribe(emit);
+              return () => {
+                offInput?.();
+                offSession();
+              };
             },
             initialLanguage: ctx.locale.getSnapshot().active,
             languageSource: {

@@ -1,8 +1,8 @@
 import type { ProfileFields } from '../document-profile.ts';
 import type { InputActions, InputState } from '@deepseek-ai/dsh-client-ui-conversation/client';
-import type { ComposerDraft } from './quote-draft.ts';
+import type { ComposerDraft, ProjectedCards } from './quote-draft.ts';
 import type { UseSidebarRightTabInfo } from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
-import type { MindNode, Expansion } from '../model.ts';
+import type { MindNode, Expansion, DeletionReceipt } from '../model.ts';
 import type { ImportNumbering, ImportReport } from '../metadata.ts';
 import type { ImportDetection } from '../import-numbering.ts';
 import type { ReviewedBatch, ReviewDraft } from '../suggestions.ts';
@@ -18,8 +18,12 @@ export interface Snapshot extends ProfileFields {
   token: string;
   canUndo: boolean;
   canRedo: boolean;
+  redoDeletion?: { group: string; target: string };
+  redoneDeletion?: Pick<DeletionReceipt, 'nodeCount' | 'pendingCount'>;
+  deletionReviews?: Pick<State, 'suggestions' | 'suggestionToken' | 'queueNotice'>;
   lastAi: boolean;
   adoptionId?: string;
+  undoAdoptionId?: string;
   adoptedIds?: string[];
   historyLimited?: boolean;
   expansionDefault?: Expansion;
@@ -37,8 +41,13 @@ export interface State {
   draftToken?: string;
   revising?: { batchId: string; id: string }[];
   suggestionToken?: string;
+  progress?: { stamp: string; batch: ReviewedBatch; unchanged: string[] };
   queueNotice?: string | null;
-  scope?: { mode: string; ids: string[] } | null;
+  scope?: {
+    mode: string;
+    ids: string[];
+    paragraphs?: { nodeId: string; ordinal: number }[];
+  } | null;
   alert?: { id: string; kind: string; message: string } | null;
 }
 export type Request = <T>(endpoint: string, payload: object) => Promise<T>;
@@ -47,8 +56,17 @@ export interface EditorProps {
   useTabInfo: UseSidebarRightTabInfo;
   useInput?: <T>(select: (state: InputState) => T) => T;
   inputActions?: InputActions;
+  bindSessionChat?: (sessionId: string) => import('./session-chat.ts').SessionChatHost;
   readInput?: (sessionId: string) => InputState | undefined;
   readComposer?: (sessionId: string) => ComposerDraft | undefined;
+  writingBridge?: import('./components/WritingActions.tsx').WritingBridge;
+  appendInstruction?: (sessionId: string, text: string) => boolean;
+  projectedCards?: ProjectedCards;
+  observeRunning?: (
+    sessionId: string,
+    notify: (running: boolean) => void,
+  ) => (() => void) | undefined;
+  observeComposer?: (sessionId: string, notify: (draft?: ComposerDraft) => void) => () => void;
   request: Request;
   initialLanguage: string;
   languageSource: { subscribe: (fn: () => void) => () => void; get: () => string };

@@ -1,30 +1,30 @@
-import { breakpoints, printLayout } from '../../style-tokens.ts';
-import React, { useRef } from 'react';
+import { printLayout, type EditorStyle } from '../../style-tokens.ts';
+import React, { useLayoutEffect, useRef } from 'react';
 import type { CopyKey } from '../../locales.ts';
 import { composing, modifierKey } from '../keyboard.ts';
 import type { Expansion } from '../../model.ts';
 import type { ArticleTitle, Numbering } from '../../format.ts';
 import type { WithEditor } from './toolbar.tsx';
 import { LayoutSelect } from './MindMapView.tsx';
-import { Icon, type IconName } from './Icon.tsx';
+import { Icon } from './Icon.tsx';
 export function ExportSettings({ editor: c }: WithEditor) {
   return (
     <div className="mw-export-settings">
-      {c.profile.type === 'regulation' && (
-        <label className="mw-title-setting">
-          {c.t('articleTitle')}
-          <select
-            aria-label={c.t('articleTitle')}
-            value={c.articleTitle}
-            onChange={(e) => c.setArticleTitle(e.target.value as ArticleTitle)}
-          >
-            <option value="omit">{c.t('articleOmit')}</option>
-            <option value="bracket">{c.t('articleBracket')}</option>
-            <option value="separate">{c.t('articleSeparate')}</option>
-          </select>
-          <small>{c.t('articleTitleHint')}</small>
-        </label>
-      )}
+      <label className="mw-title-setting">
+        {c.t('articleTitle')}
+        <select
+          aria-label={c.t('articleTitle')}
+          value={c.articleTitle}
+          onChange={(e) => c.setArticleTitle(e.target.value as ArticleTitle)}
+        >
+          <option value="omit">{c.t('articleOmit')}</option>
+          <option value="bracket">{c.t('articleBracket')}</option>
+          <option value="separate">{c.t('articleSeparate')}</option>
+        </select>
+        <small>
+          {c.t(c.profile.type === 'regulation' ? 'articleTitleHint' : 'articleFormatHint')}
+        </small>
+      </label>
       <div className="mw-settings-row">
         <label>
           {c.t('scheme')}
@@ -65,57 +65,55 @@ function QuickReference({ editor: c }: WithEditor) {
   const content = useRef<HTMLDivElement>(null);
   const mod = modifierKey();
   const click = c.t('quickClick');
-  const groups: [string, [string, CopyKey, IconName][]][] = [
+  const scrolls = c.navigation.wheelMode === 'scroll';
+  const groups: [string, [string, CopyKey][]][] = [
     [
       c.t('quickSelection'),
       [
-        [click, 'quickSelectOne', 'locate'],
-        [mod + ' + ' + click, 'quickSelectMore', 'plus'],
-        ['Shift + ' + click, 'quickSelectRange', 'list'],
-        [mod + ' + A', 'selectLevel', 'list'],
-        [c.t('pickByChapter'), 'quickPick', 'selection'],
+        [click, 'quickSelectOne'],
+        [mod + '+' + click, 'quickSelectMore'],
+        ['Shift+' + click, 'quickSelectRange'],
+        [c.t('quickFoldMenu'), 'quickContextScope'],
+        ['Esc', 'clearTreeSelection'],
+        [mod + '+A', 'selectLevel'],
+        [c.t('pickByChapter'), 'quickPick'],
       ],
     ],
     [
       c.t('quickCanvas'),
       [
-        [c.t('quickBlankLeft'), 'quickBox', 'selection'],
-        [
-          c.t(c.navigation.editorWidth < breakpoints.narrow ? 'quickBlankLeft' : 'quickPanKeys'),
-          'quickPan',
-          'locate',
-        ],
-        [
-          (c.navigation.wheelMode === 'scroll' ? mod + ' + ' : '') + c.t('quickWheel'),
-          'quickZoom',
-          'search',
-        ],
-        [mod + ' + 0', 'center', 'fit'],
-        [c.t('quickDrag'), 'quickMove', 'arrowUp'],
+        [c.t('quickBlankLeft'), 'quickBox'],
+        [c.t('quickPanKeys') + (scrolls ? ' / ' + c.t('quickWheel') : ''), 'quickPan'],
+        [(scrolls ? mod + '+' : '') + c.t('quickWheel'), 'quickZoom'],
+        [mod + '+0', 'center'],
+        [c.t('quickDrag'), 'quickMove'],
+        [c.t('levelsShort'), 'foldLevels'],
+        [c.t('foldAltHint'), 'quickFoldTree'],
+        [c.t('quickFoldMenu'), 'quickFoldRelatives'],
       ],
     ],
     [
       c.t('quickEdit'),
       [
-        ['Tab', 'guideChild', 'plus'],
-        ['Enter', 'guideSibling', 'plus'],
-        ['F2', 'keyEdit', 'edit'],
-        ['Delete', 'keyDelete', 'trash'],
-        [mod + ' + Z', 'undo', 'undo'],
+        ['Tab', 'guideChild'],
+        ['Enter', 'guideSibling'],
+        ['F2', 'keyEdit'],
+        ['Delete', 'keyDelete'],
+        [mod + '+Z', 'undo'],
       ],
     ],
     [
       'AI',
       [
-        [c.t('polish'), 'quickAi', 'ai'],
-        [c.t('reviewState'), 'quickReview', 'check'],
+        [c.t('polish'), 'quickAi'],
+        [c.t('reviewState'), 'quickReview'],
       ],
     ],
     [
       c.t('preview'),
       [
-        [click, 'quickQuote', 'note'],
-        [mod + ' + Shift + L', 'quickReadOnly', 'question'],
+        [click, 'quickQuote'],
+        [mod + '+Shift+L', 'quickReadOnly'],
       ],
     ],
   ];
@@ -156,13 +154,11 @@ function QuickReference({ editor: c }: WithEditor) {
               {column.map(([name, actions]) => (
                 <section key={name}>
                   <h3>{name}</h3>
+                  {name === c.t('preview') && <p>{c.t('previewQuoteUsage')}</p>}
                   <dl>
-                    {actions.map(([key, label, icon]) => (
+                    {actions.map(([key, label]) => (
                       <div key={label}>
-                        <dt>
-                          <Icon name={icon} />
-                          {c.t(label)}
-                        </dt>
+                        <dt>{c.t(label)}</dt>
                         <dd>
                           <kbd>{key}</kbd>
                         </dd>
@@ -179,17 +175,44 @@ function QuickReference({ editor: c }: WithEditor) {
   );
 }
 export function Settings({ editor: c }: WithEditor) {
+  const closeButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (c.drawer === 'settings') closeButton.current?.focus?.({ preventScroll: true });
+  }, [c.drawer]);
   if (c.drawer === 'help') return <QuickReference editor={c} />;
   if (c.drawer !== 'settings') return null;
   return (
-    <aside className="mw-drawer mw-settings" aria-label={c.t('settings')}>
+    <aside
+      className="mw-drawer mw-settings"
+      aria-label={c.t('settings')}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (composing(e.nativeEvent)) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          c.openDrawer(null);
+        }
+      }}
+    >
       <div className="mw-drawer-heading">
         <strong>{c.t('settings')}</strong>
-        <button aria-label={c.t('close')} onClick={() => c.openDrawer(null)}>
+        <button ref={closeButton} aria-label={c.t('close')} onClick={() => c.openDrawer(null)}>
           <Icon name="close" />
         </button>
       </div>
       <div className="mw-drawer-content">
+        {/* Typeset style. */}
+        <label>
+          {c.t('uiStyle')}
+          <select
+            aria-label={c.t('uiStyle')}
+            value={c.uiStyle}
+            onChange={(e) => c.setUiStyle(e.target.value as EditorStyle)}
+          >
+            <option value="soft">{c.t('styleSoft')}</option>
+            <option value="typeset">{c.t('styleTypeset')}</option>
+          </select>
+        </label>
         {c.profile.legacy && (
           <label className="mw-setting-check">
             <input
@@ -254,7 +277,10 @@ export function Settings({ editor: c }: WithEditor) {
           中文 / English
         </button>
         <details>
-          <summary>{c.t('about')}</summary>
+          <summary>
+            <Icon name="right" />
+            {c.t('about')}
+          </summary>
           <p>{c.t('hostWriteLimit')}</p>
         </details>
       </div>

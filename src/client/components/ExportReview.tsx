@@ -59,6 +59,7 @@ export function ExportReview({ editor: c }: WithEditor) {
       <div className="mw-drawer-content">
         {review.pendingCount > 0 && (
           <p className="mw-export-pending" role="status">
+            <Icon name="warning" />
             {c.t('pendingExport').replace('{n}', String(review.pendingCount))}
           </p>
         )}
@@ -98,6 +99,7 @@ export function ExportReview({ editor: c }: WithEditor) {
         {!!review.health.filter((i) => i.severity !== 'error' && i.code !== 'reference').length && (
           <details open>
             <summary>
+              <Icon name="right" />
               {c.t('health')} (
               {review.health.filter((i) => i.severity !== 'error' && i.code !== 'reference').length}
               )
@@ -125,6 +127,7 @@ export function ExportReview({ editor: c }: WithEditor) {
         {review.excluded.length > 0 && (
           <details>
             <summary>
+              <Icon name="right" />
               {c.t('excludedContent')} ({review.excluded.length})
             </summary>
             <ul>
@@ -142,6 +145,7 @@ export function ExportReview({ editor: c }: WithEditor) {
         {review.unresolved.length > 0 && (
           <details open>
             <summary>
+              <Icon name="right" />
               {c.t('unresolvedReferences')} ({review.unresolved.length})
             </summary>
             <ul>

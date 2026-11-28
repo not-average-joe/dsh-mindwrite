@@ -16,7 +16,7 @@ export interface MapViewport {
 }
 
 export function pastDragThreshold(start: Point, end: Point) {
-  return Math.hypot(end.x - start.x, end.y - start.y) > 4;
+  return Math.max(Math.abs(end.x - start.x), Math.abs(end.y - start.y)) > 4;
 }
 
 export function viewportPoint(point: Point, port: MapViewport): Point {

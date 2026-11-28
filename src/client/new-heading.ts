@@ -6,6 +6,7 @@ export interface NewHeading {
   owner: string;
   parentId: string;
   afterId?: string;
+  preserveSelection?: boolean;
   node: MindNode;
 }
 

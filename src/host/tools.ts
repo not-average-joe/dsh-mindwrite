@@ -19,7 +19,8 @@ export const versionFields = {
 const readSchema = z.object({ path: z.string().optional() }).strict();
 const writeSchema = readSchema.extend({
   ...versionFields,
-  operations: z.array(operationSchema).min(1).max(1000),
+  operations: z.array(operationSchema).max(1000).default([]),
+  unchangedIds: z.array(z.string()).max(3000).optional(),
 });
 // The schema can describe nested children for explicit article/unlimited grants.
 const nodeRef = { $ref: '#/$defs/node' };
@@ -146,6 +147,7 @@ export function registerTools(
       description: [
         '选区改写只提交预览建议，请一次提交全部选中条目。无卡普通对话只读。先 read 取得 revision/token。update(id,title/body/note/collapsed)、',
         'add(parentId,nodes,index)、move(id,parentId,index)、delete(id)。',
+        '通顺的条目在 unchangedIds 报告无需修改，只把真实差异送审。',
         'index 为移除移动项后的零基位置。选区完善仅 body，标题模式仅 title，修改说明模式仅 note，扩写仅 add。',
         WRITING_FIELDS +
           '越界整批拒绝。选区任务按返回状态作答，staged 后只用两到四句话合并说明改动、依据和待补事实。指出依据的位置，不复述修改前后的正文。',
@@ -157,6 +159,7 @@ export function registerTools(
           path: { type: 'string' },
           revision: { type: 'integer' },
           token: { type: 'string' },
+          unchangedIds: { type: 'array', items: { type: 'string' } },
           operations: {
             type: 'array',
             items: {
@@ -176,7 +179,7 @@ export function registerTools(
             },
           },
         },
-        required: ['revision', 'token', 'operations'],
+        required: ['revision', 'token'],
       },
       async execute(args, exec) {
         exec.signal.throwIfAborted();
@@ -189,6 +192,7 @@ export function registerTools(
             const result = await store.submitSuggestions(key, a, sessionId, a.operations, {
               scope,
               signal: exec.signal,
+              unchangedIds: a.unchangedIds,
             });
             return result.missing.length
               ? {
@@ -196,9 +200,15 @@ export function registerTools(
                   status: 'incomplete',
                   replyInstruction: result.suggested.length
                     ? '已收到部分改动，尚未暂存。只补交 missing 中的选中项。若就此结束，只说明已提交的范围和缺项。'
-                    : '尚无实际改动，没有待审建议。确有必要时只提交选中项的改动。',
+                    : '请核对 missing 中的条目，改动放入 operations，通顺的条目放入 unchangedIds。',
                 }
-              : { ...result, status: 'staged', replyInstruction: SUGGESTION_REPLY_HINT };
+              : {
+                  ...result,
+                  status: result.suggested.length ? 'staged' : 'unchanged',
+                  replyInstruction: result.suggested.length
+                    ? SUGGESTION_REPLY_HINT
+                    : '告诉作者已核对，无需修改。',
+                };
           } catch (error) {
             if (store.publicationStatus(sessionId) === 'failed')
               throw new MindError(

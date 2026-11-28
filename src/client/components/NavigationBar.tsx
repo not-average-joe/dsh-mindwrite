@@ -17,7 +17,11 @@ export function NavigationBar({ editor: c }: WithEditor) {
     if (!results.length) return;
     const value = (next + results.length) % results.length;
     setIndex(value);
-    c.focusNode(results[value].node.id);
+    const { node } = results[value];
+    c.focusNode(
+      node.id,
+      node.body.toLocaleLowerCase().includes(c.search.trim().toLocaleLowerCase()),
+    );
     c.setSearchOpen(false);
   }
   if (!c.snapshot) return null;

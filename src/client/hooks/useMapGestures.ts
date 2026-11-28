@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef } from 'react';
-import { breakpoints } from '../../style-tokens.ts';
+import { uniqueItems } from '../selection.ts';
 import { composing } from '../keyboard.ts';
 import {
   boxBetween,
@@ -22,7 +22,7 @@ interface Gesture {
   port: MapViewport;
   selection: string[];
   owner: string;
-  chapterPicker: boolean;
+  direct: boolean;
   node: HTMLElement | null;
   capture: Element;
   dragged: boolean;
@@ -62,17 +62,15 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
       if (g.frame !== undefined) cancelAnimationFrame(g.frame);
       if (preview.current) preview.current.hidden = true;
       if (g.capture.hasPointerCapture(g.id)) g.capture.releasePointerCapture(g.id);
-      if (discard || g.dragged || g.button !== 0 || g.menuAt || (space && !g.chapterPicker))
+      if (discard || g.dragged || g.button !== 0 || g.menuAt || (space && !g.direct))
         consumed.add(g.id);
       const current = live.current.c;
-      if (
-        g.mode === 'pan' &&
-        g.dragged &&
-        current.board.current === board &&
-        g.owner === documentKey(current.snapshot)
-      ) {
-        settledScroll = { x: board.scrollLeft, y: board.scrollTop };
-        current.navigation.onScroll();
+      if (g.mode === 'pan' && g.dragged) {
+        board.removeAttribute('data-moving');
+        if (current.board.current === board && g.owner === documentKey(current.snapshot)) {
+          settledScroll = { x: board.scrollLeft, y: board.scrollTop };
+          current.navigation.onScroll();
+        }
       }
     }
     function cancel() {
@@ -94,8 +92,11 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
     }
     function advance(g: Gesture, e: PointerEvent, previewFrame: boolean) {
       g.end = point(e);
-      if (!g.dragged && !pastDragThreshold(g.start, g.end)) return;
-      g.dragged = true;
+      if (!g.dragged) {
+        if (!pastDragThreshold(g.start, g.end)) return;
+        g.dragged = true;
+        if (g.mode === 'pan') board.setAttribute('data-moving', '');
+      }
       if (space) space.used = true;
       if (g.mode === 'pan') {
         board.scrollLeft = g.port.scroll.x - (g.end.x - g.start.x);
@@ -113,20 +114,22 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
       if (
         el.closest(controls) ||
         editor.composingNodes.current.size ||
-        (node &&
-          (node.dataset.nodeId === editor.editing ||
-            node.dataset.nodeId === editor.inlineEdit?.id ||
-            node.dataset.nodeId === editor.newHeading?.node.id))
+        editor.editing ||
+        editor.inlineEdit ||
+        editor.newHeading
       )
         return;
       const direct = e.pointerType === 'touch' || e.pointerType === 'pen';
-      const chapterPicker = direct || editor.navigation.editorWidth < breakpoints.narrow;
       if (
         (!direct && (e.pointerType !== 'mouse' || (e.button !== 0 && e.button !== 2))) ||
         e.button < 0
       )
         return;
-      if (!direct && e.button === 0 && ((node && !space) || e.ctrlKey || e.metaKey || e.altKey))
+      if (
+        !direct &&
+        e.button === 0 &&
+        ((node && !space) || e.altKey || (space && (e.ctrlKey || e.metaKey)))
+      )
         return;
       const rect = board.getBoundingClientRect();
       const port: MapViewport = {
@@ -152,11 +155,11 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
         start,
         end: start,
         port,
-        chapterPicker,
+        direct,
         node,
         selection: editor.selection,
         owner: documentKey(editor.snapshot),
-        mode: chapterPicker || space || e.button !== 0 ? 'pan' : 'box',
+        mode: direct || space || e.button === 2 ? 'pan' : 'box',
         capture: node ? el : board,
         dragged: false,
         listeners: new AbortController(),
@@ -206,15 +209,25 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
           advance(g, up, false);
           finish(g, false);
           if (g.dragged) {
-            if (!g.node) current.onboarding.offer('blankDrag', g.chapterPicker);
+            if (g.mode === 'pan' && !g.node)
+              current.onboarding.offer(direct ? 'blankDrag' : 'blankDragMouse086', direct);
             if (g.mode === 'box' && current.layout) {
               const ids = boxSelection(current.layout.nodes, g.port, g.start, g.end);
-              current.replaceSelection(
-                current.newHeading ? ids.filter((id) => id !== current.newHeading!.node.id) : ids,
-              );
+              const hits = current.newHeading
+                ? ids.filter((id) => id !== current.newHeading!.node.id)
+                : ids;
+              if (!hits.length) return;
+              current.onboarding.offer('blankDragMouse086', false);
+              if (e.ctrlKey || e.metaKey || e.shiftKey) {
+                current.chooseItems(
+                  uniqueItems([
+                    ...current.navigation.items,
+                    ...hits.map((id) => current.pickScope(id)),
+                  ]),
+                  'box',
+                );
+              } else current.replaceSelection(hits);
             }
-          } else if (!g.node && g.button === 0 && textFocus) {
-            board.focus({ preventScroll: true });
           } else if (g.node && (g.button === 2 || g.menuAt)) {
             const at = g.menuAt ?? g.end;
             live.current.openMenu(g.node, at.x, at.y);
@@ -223,19 +236,14 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
             // The tap belongs to the original card. Consume any compatibility click as well.
             consumed.add(g.id);
             const id = g.node.dataset.nodeId!;
-            if (current.navigation.hideLabels) {
-              current.navigation.readable(id);
-              current.onboarding.offer('selection', true);
-            } else {
-              if (!up.ctrlKey && !up.metaKey && !up.shiftKey)
-                current.focusWithoutSelecting(g.node.querySelector<HTMLElement>('.mw-node-title'));
-              current.select(id, {
-                ctrlKey: up.ctrlKey,
-                metaKey: up.metaKey,
-                shiftKey: up.shiftKey,
-                nativeEvent: up,
-              });
-            }
+            if (!up.ctrlKey && !up.metaKey && !up.shiftKey)
+              current.focusWithoutSelecting(g.node.querySelector<HTMLElement>('.mw-node-title'));
+            current.select(id, {
+              ctrlKey: up.ctrlKey,
+              metaKey: up.metaKey,
+              shiftKey: up.shiftKey,
+              nativeEvent: up,
+            });
           }
         },
         during,
@@ -382,8 +390,13 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
           armed.element === document.activeElement &&
           !editor.locked
         ) {
-          if (editor.navigation.hideLabels) editor.navigation.readable(id);
-          else editor.setEditing(id);
+          if (editor.navigation.hideLabels) {
+            editor.navigation.readable(id);
+            if (!editor.selection.includes(id)) editor.setSelection([id]);
+          } else {
+            if (!editor.selection.includes(id)) editor.setSelection([id]);
+            editor.setEditing(id);
+          }
         }
       },
       capture,

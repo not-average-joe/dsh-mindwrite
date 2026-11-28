@@ -14,9 +14,20 @@ import type { ProfileFields, DocumentType, Numbering } from './document-profile.
 import { ProgressiveGeneration } from './progressive.ts';
 import { importNumberingSchema, type ImportNumbering, type ImportReport } from './metadata.ts';
 import { createHash } from 'node:crypto';
-import { applyPatch, treePatch, compactHistory, trimHistory } from './history.ts';
+import { once } from 'node:events';
+import {
+  applyPatch,
+  treePatch,
+  compactHistory,
+  trimHistory,
+  foldLabel,
+  foldHistory,
+} from './history.ts';
 import {
   adoptionOperations,
+  planBulkReview,
+  type BulkTarget,
+  type ReviewProgress,
   batchesSchema,
   mergeBatches,
   reviewDraftSchema,
@@ -36,12 +47,16 @@ import {
 import {
   applyOperations,
   checkScope,
+  foldUpdate,
+  flatten,
+  selectedRoots,
   find,
   MindError,
   newDocument,
   parseDocument,
   type BackupCopy,
   type BackupReceipt,
+  type DeletionReceipt,
   type MindDocument,
   type MindNode,
   validateRoot,
@@ -78,6 +93,10 @@ export interface Version {
   revision: number;
   token: string;
 }
+export interface KnownReviews {
+  knownSuggestions?: string;
+  knownDrafts?: string;
+}
 export interface Snapshot extends Version {
   document: MindDocument;
   text: string;
@@ -99,17 +118,27 @@ interface SuggestionFile {
   stored: SuggestionBatch[];
   batches: SuggestionBatch[];
   corrupt?: boolean;
+  retiredTargets?: Set<string>;
+}
+function omitTargets(batches: SuggestionBatch[], ids: Set<string>) {
+  return batches.flatMap((batch) => {
+    const entries = batch.entries.filter((entry) => !ids.has(entry.id));
+    return entries.length ? [{ ...batch, entries }] : [];
+  });
 }
 interface Protection {
   scope: Scope;
   snapshot: Snapshot;
   controller: AbortController;
+  unlocked: AbortController;
   journal?: string;
   publishedAt?: string;
   finishing?: boolean;
   batch?: SuggestionBatch;
   publication?: { status: 'staged' } | { status: 'failed'; error: unknown };
   addedRequests?: Set<string>;
+  unchanged?: Set<string>;
+  progress?: { stamp: string; batch: ReviewedBatch; unchanged: string[] };
   revised?: Map<string, Suggestion>;
   replaced?: Map<string, { old: Suggestion; version: number; hash: string }>;
 }
@@ -124,6 +153,7 @@ const reviewMetadata = z.object({
   drafts: z.array(reviewDraftSchema),
   editions: z.record(z.string(), z.array(edition).max(2)),
 });
+type MutationResult = boolean | void | typeof foldChange | (() => Promise<void>);
 type Editions = z.infer<typeof reviewMetadata>['editions'];
 function editionOf(entry: Suggestion) {
   const { version = 0, ...fields } = entry;
@@ -137,7 +167,10 @@ export interface ToolWriteReceipt {
   after: string;
   version: string;
 }
+const foldChange = Symbol('fold change');
+
 export class DocumentStore {
+  prepareFoldQuotes?: (key: string, before: string, after: string) => Promise<void>;
   readonly scopes = new Map<string, Scope>();
   readonly alerts = new Map<string, IntegrityAlert>();
   onIntegrityAlert?: (sessionId: string, alert: IntegrityAlert) => void;
@@ -362,6 +395,7 @@ export class DocumentStore {
       scope,
       snapshot,
       controller: new AbortController(),
+      unlocked: new AbortController(),
     });
     this.scopes.set(scope.sessionId, scope);
   }
@@ -481,6 +515,13 @@ export class DocumentStore {
   isRevision(sessionId: string) {
     return !!this.protections.get(sessionId)?.scope.revisions;
   }
+  generationProgress(sessionId: string, key: string, known?: string) {
+    const active = this.protections.get(sessionId);
+    if (!active || active.scope.key !== key || active.scope.cancelled || active.scope.breached)
+      return;
+    const progress = active.progress;
+    if (progress && progress.stamp !== known) return progress;
+  }
   publicationStatus(sessionId: string) {
     return this.protections.get(sessionId)?.publication?.status;
   }
@@ -489,7 +530,12 @@ export class DocumentStore {
     const { scope } = active;
     if (active.publication?.status === 'staged' || scope.cancelled || !entries.length) return;
     active.finishing = true;
-    active.batch ??= { id: scope.batch, time: new Date().toISOString(), entries };
+    active.batch ??= {
+      id: scope.batch,
+      time: new Date().toISOString(),
+      entries,
+      progress: { suggested: entries.length, unchanged: active.unchanged?.size ?? 0 },
+    };
     try {
       if (scope.revisions) await this.publishRevisions(active, entries);
       else await this.stageBatch(active);
@@ -516,7 +562,7 @@ export class DocumentStore {
     }
     if (!scope.cancelled) active.publication = { status: 'staged' };
   }
-  async finishScope(sessionId: string) {
+  async finishScope(sessionId: string, onReviewed?: (progress: ReviewProgress) => void) {
     const active = this.protections.get(sessionId);
     if (!active) return;
     return this.serial(active.scope.key, async () => {
@@ -604,13 +650,15 @@ export class DocumentStore {
         !scope.cancelled && active.publication?.status === 'staged'
           ? active.batch?.entries.length
           : undefined;
+      if (!scope.cancelled && active.publication?.status === 'staged')
+        onReviewed?.({ suggested: count ?? 0, unchanged: active.unchanged?.size ?? 0 });
       this.cancelScope(sessionId);
       this.previews.delete(sessionId);
       this.scopes.delete(sessionId);
       this.protections.delete(sessionId);
       if (this.alerts.get(sessionId)?.kind === 'staging') this.alerts.delete(sessionId);
       return count;
-    });
+    }).finally(() => active.unlocked.abort());
   }
   preview(sessionId: string) {
     return this.previews.get(sessionId);
@@ -704,17 +752,18 @@ export class DocumentStore {
       file.batches = pendingBatches(
         file.stored.filter((b) => !withheld.has(b.id)),
         snapshot.document.lastAdoption,
+        snapshot.document.additionalAdoptions,
       );
     }
     return file;
   }
   private async reviewFiles(key: string, sessionId: string, snapshot: Snapshot) {
     const paths = await this.queuePaths(key, sessionId, snapshot);
-    const [{ ids }, metadata] = await Promise.all([
+    const [withheld, metadata] = await Promise.all([
       this.withheld(paths.journal),
       this.draftFile(key, sessionId, snapshot),
     ]);
-    const read = (path: string) => this.readQueue(path, snapshot, ids, metadata.editions);
+    const read = (path: string) => this.readQueue(path, snapshot, withheld.ids, metadata.editions);
     const [originals, paragraphs, deferred, paragraphDeferred] = await Promise.all([
       Promise.all(paths.primary.map(read)),
       read(paths.paragraphs),
@@ -722,6 +771,24 @@ export class DocumentStore {
       read(paths.paragraphDeferred),
     ]);
     const files = [...originals, paragraphs, deferred, paragraphDeferred];
+    if (snapshot.document.deletedReviewTargets?.length) {
+      const missing = new Set(snapshot.document.deletedReviewTargets);
+      for (const { node } of flatten(snapshot.document.root)) missing.delete(node.id);
+      // A pending entry must survive unrelated queue writes while history can still restore it.
+      const retired = new Set(missing);
+      for (const h of snapshot.document.history) {
+        if (!retired.size) break;
+        if (h.patch) {
+          for (const { id, before } of h.patch.changes) if (before) retired.delete(id);
+        } else {
+          for (const { node } of flatten(h.before)) retired.delete(node.id);
+        }
+      }
+      for (const file of files) {
+        file.batches = omitTargets(file.batches, missing);
+        if (retired.size) file.retiredTargets = retired;
+      }
+    }
     const primary = originals.find((file) => file.text !== undefined) ?? originals[0];
     const merged = mergeBatches([...originals, paragraphs].map((file) => file.batches));
     const overflow = mergeBatches([deferred.batches, paragraphDeferred.batches]);
@@ -733,8 +800,8 @@ export class DocumentStore {
         : undefined;
     const showDeferred = waiting && !damaged && !merged.batches.length && !merged.conflicts.size;
     const batches = (showDeferred ? overflow : merged).batches;
-    const conflicts = new Set([...merged.conflicts, ...overflow.conflicts]);
     const all = mergeBatches(files.map((f) => f.batches));
+    const conflicts = all.conflicts;
     const queueNotice = damaged
       ? `请先处理损坏的建议文件 ${damaged.path}，可从备份恢复。${waiting ? '新批建议已单独保存于 ' + waiting : ''}`
       : conflicts.size
@@ -753,6 +820,7 @@ export class DocumentStore {
       paragraphDeferred,
       waiting,
       journal: paths.journal,
+      journalText: withheld.text,
       batches,
       damaged,
       queueNotice,
@@ -820,14 +888,17 @@ export class DocumentStore {
     key: string,
     sessionId: string,
     snapshot: Snapshot,
-    nodeId: string,
+    nodeId: string | string[],
     paragraph?: number,
   ) {
     const { allBatches, metadata } = await this.reviewFiles(key, sessionId, snapshot);
     const scope = {
       mode: 'polish' as const,
-      ids: [nodeId],
-      paragraphs: paragraph === undefined ? [] : [{ nodeId, ordinal: paragraph, original: '' }],
+      ids: Array.isArray(nodeId) ? nodeId : [nodeId],
+      paragraphs:
+        paragraph === undefined || Array.isArray(nodeId)
+          ? []
+          : [{ nodeId, ordinal: paragraph, original: '' }],
     };
     const matches = scopeMatches(scope, allBatches);
     if (!matches.length) return [];
@@ -1020,7 +1091,14 @@ export class DocumentStore {
       };
       await this.saveSuggestions(
         side,
-        [...pendingBatches(side.stored, snapshot.document.lastAdoption), batch!],
+        [
+          ...pendingBatches(
+            side.stored,
+            snapshot.document.lastAdoption,
+            snapshot.document.additionalAdoptions,
+          ),
+          batch!,
+        ],
         scope.sessionId,
         check,
         active.controller.signal,
@@ -1053,7 +1131,7 @@ export class DocumentStore {
     }
   }
   private async saveSuggestions(
-    side: { path: string; text?: string; documentId: string },
+    side: Pick<SuggestionFile, 'path' | 'text' | 'documentId' | 'retiredTargets'>,
     batches: SuggestionBatch[],
     sessionId: string,
     check?: () => void,
@@ -1061,6 +1139,7 @@ export class DocumentStore {
     beforePublish?: () => Promise<void>,
     deferred = false,
   ) {
+    if (side.retiredTargets) batches = omitTargets(batches, side.retiredTargets);
     const text = JSON.stringify(batches);
     if (
       beforePublish &&
@@ -1069,7 +1148,7 @@ export class DocumentStore {
     )
       throw new MindError('SUGGESTION_LIMIT', '暂存区已满，请先处理已有建议');
     check?.();
-    if (side.text === text) return;
+    if (side.text === text) return text;
     const commit = await this.prepare(side.path, side.text, sessionId);
     const backups = this.disk.backups;
     if (backups && side.text !== undefined) {
@@ -1102,6 +1181,7 @@ export class DocumentStore {
     check?.();
     await beforePublish?.();
     await commit(text, check, signal);
+    return text;
   }
   async suggestionState(key: string, sessionId: string, snapshot: Snapshot, known?: string) {
     let suggestionToken;
@@ -1115,7 +1195,15 @@ export class DocumentStore {
         paths.journal,
       ];
       const versions = await Promise.all(keys.map((path) => this.disk.version!(path)));
-      suggestionToken = token(JSON.stringify([keys, versions, snapshot.document.lastAdoption]));
+      suggestionToken = token(
+        JSON.stringify([
+          keys,
+          versions,
+          snapshot.document.lastAdoption,
+          snapshot.document.additionalAdoptions,
+          snapshot.document.deletedReviewTargets?.length ? snapshot.token : undefined,
+        ]),
+      );
       if (known === suggestionToken) return { suggestionToken };
     }
     const { suggestions, queueNotice } = await this.reviewList(key, sessionId, snapshot);
@@ -1215,11 +1303,8 @@ export class DocumentStore {
     const request =
       !scope.revisions && scope.mode === 'expand' ? token(JSON.stringify(authorized)) : undefined;
     if (request && protection.addedRequests?.has(request)) return snapshot;
-    const next = applyOperations(
-      (!scope.revisions && this.previews.get(sessionId)) || snapshot.document.root,
-      authorized,
-      scope,
-    );
+    const baseline = (!scope.revisions && this.previews.get(sessionId)) || snapshot.document.root;
+    const next = authorized.length ? applyOperations(baseline, authorized, scope) : baseline;
     signal?.throwIfAborted();
     if (scope.cancelled) throw new MindError('CANCELLED', '本次选区任务已取消');
     if (scope.revisions) {
@@ -1256,9 +1341,17 @@ export class DocumentStore {
     expected: Version,
     sessionId: string,
     operations: Operation[],
-    { scope, signal }: { scope: Scope; signal: AbortSignal },
+    {
+      scope,
+      signal,
+      unchangedIds = [],
+    }: { scope: Scope; signal: AbortSignal; unchangedIds?: string[] },
   ) {
     return this.serial(key, async () => {
+      if (unchangedIds.some((id) => !scope.ids.includes(id)))
+        throw new MindError('SCOPE_VIOLATION', '无需修改的条目越出本轮范围。');
+      if (!operations.length && !unchangedIds.length)
+        throw new MindError('SELECTION', '请提交修改或已核对的条目。');
       const snapshot = await this.changePreview(
         key,
         expected,
@@ -1273,25 +1366,42 @@ export class DocumentStore {
         ? [...(this.protections.get(sessionId)!.revised?.values() ?? [])]
         : suggestedEntries(scope, snapshot.document.root, this.previews.get(sessionId)!);
       const suggested = new Set(entries.map((entry) => entry.id));
-      const missing = scope.ids.filter((id) => !suggested.has(id));
+      const active = this.protections.get(sessionId)!;
+      const unchanged = (active.unchanged ??= new Set());
+      for (const id of unchangedIds) unchanged.add(id);
+      for (const id of suggested) unchanged.delete(id);
+      const missing = scope.ids.filter((id) => !suggested.has(id) && !unchanged.has(id));
       if (!missing.length) {
-        const active = this.protections.get(sessionId)!;
         const cancel = () => {
           if (active.publication?.status !== 'staged') this.cancelScope(sessionId);
         };
         signal.addEventListener('abort', cancel, { once: true });
         try {
-          await this.publishBatch(active, entries);
+          if (entries.length) await this.publishBatch(active, entries);
+          else {
+            active.finishing = true;
+            active.publication = { status: 'staged' };
+          }
         } finally {
           signal.removeEventListener('abort', cancel);
         }
         if (scope.cancelled) throw new MindError('CANCELLED', '本次选区任务已取消。');
       }
+      const [batch] = this.reviewed([
+        { id: scope.batch, time: active.progress?.batch.time ?? new Date().toISOString(), entries },
+      ]);
+      const done = [...unchanged];
+      active.progress = {
+        batch,
+        unchanged: done,
+        stamp: token(JSON.stringify([scope.batch, batch.entries.map((e) => e.digest), done])),
+      };
       return {
         revision: snapshot.revision,
         token: scope.revisionToken ?? snapshot.token,
         suggested: [...suggested],
         missing,
+        ...(unchanged.size && { unchangedIds: [...unchanged] }),
       };
     });
   }
@@ -1315,15 +1425,125 @@ export class DocumentStore {
       expected,
       sessionId,
       actor,
-      (d) =>
-        this.recordChange(
+      (d) => {
+        const folding = actor === 'human' && operations.every(foldUpdate);
+        const changed = this.recordChange(
           d,
           applyOperations(d.root, operations),
           batch,
-          actor === 'ai' ? 'AI' : '编辑 / Edit',
-        ),
+          actor === 'ai' ? 'AI' : folding ? foldLabel : '编辑 / Edit',
+        );
+        if (!changed) return false;
+        if (folding) return foldChange;
+      },
       authorization,
     );
+  }
+  private async reviewDeletion(
+    key: string,
+    sessionId: string,
+    source: Snapshot,
+    removed: Set<string>,
+    known?: KnownReviews,
+  ) {
+    const d = source.document;
+    const queues = await this.reviewFiles(key, sessionId, source);
+    if (known) {
+      const [reviews, drafts] = await Promise.all([
+        known.knownSuggestions !== undefined
+          ? this.suggestionState(key, sessionId, source, known.knownSuggestions)
+          : undefined,
+        known.knownDrafts !== undefined
+          ? this.draftState(key, sessionId, source, known.knownDrafts)
+          : undefined,
+      ]);
+      if (
+        (reviews && reviews.suggestionToken !== known.knownSuggestions) ||
+        (drafts?.draftToken !== undefined && drafts.draftToken !== known.knownDrafts)
+      )
+        throw new MindError('CONFLICT', '请重新选择要删除的小节。');
+    }
+    const uncertain = queues.files.some((file) =>
+      file.batches.some(
+        (batch) =>
+          queues.ambiguous.has(batch.id) && batch.entries.some((entry) => removed.has(entry.id)),
+      ),
+    );
+    if (queues.damaged || uncertain)
+      throw new MindError('SUGGESTION', queues.queueNotice ?? '无法核对待审建议。');
+    const affected = queues.allBatches.flatMap((batch) =>
+      batch.entries.filter((entry) => removed.has(entry.id)),
+    );
+    if (affected.length || d.deletedReviewTargets?.length) {
+      const previous = new Set(d.deletedReviewTargets);
+      const hidden = new Set(affected.map((entry) => entry.id));
+      // Drop markers whose original queues have been processed or compacted.
+      if (previous.size)
+        for (const file of queues.files)
+          for (const batch of file.stored)
+            for (const entry of batch.entries) if (previous.has(entry.id)) hidden.add(entry.id);
+      if (hidden.size) d.deletedReviewTargets = [...hidden];
+      else delete d.deletedReviewTargets;
+    }
+    const observed = [
+      ...queues.files.map(({ path, text }) => ({ path, text })),
+      { path: queues.metadata.path, text: queues.metadata.raw },
+      { path: queues.journal, text: queues.journalText },
+    ];
+    // Our own writers share the manuscript lock. An older host may replace a side file independently.
+    const verify = async () => {
+      const unchanged = await Promise.all(
+        observed.map(async ({ path, text }) => (await this.disk.read(path)) === text),
+      );
+      if (unchanged.includes(false)) throw new MindError('CONFLICT', '请重新选择要删除的小节。');
+    };
+    return { pendingCount: affected.length, verify };
+  }
+  async deleteSections(
+    key: string,
+    expected: Version,
+    sessionId: string,
+    ids: string[],
+    known?: KnownReviews,
+  ): Promise<DeletionReceipt & { snapshot: Snapshot }> {
+    const group = 'delete:' + crypto.randomUUID();
+    let receipt: DeletionReceipt;
+    const snapshot = await this.transaction(
+      key,
+      expected,
+      sessionId,
+      'human',
+      async (d, source) => {
+        const rows = flatten(d.root);
+        const selected = new Set(ids);
+        if (
+          !selected.size ||
+          selected.has(d.root.id) ||
+          rows.filter((r) => selected.has(r.node.id)).length !== selected.size
+        )
+          throw new MindError('CONFLICT', '请重新选择要删除的小节。');
+        const roots = selectedRoots(rows, selected);
+        const rootIds = roots.map((r) => r.node.id);
+        const removed = new Set(
+          roots.flatMap((r) => flatten(r.node).map((child) => child.node.id)),
+        );
+        const { pendingCount, verify } = await this.reviewDeletion(
+          key,
+          sessionId,
+          source,
+          removed,
+          known,
+        );
+        const next = applyOperations(
+          d.root,
+          rootIds.map((id) => ({ type: 'delete', id })),
+        );
+        this.recordChange(d, next, group, '编辑 / Edit');
+        receipt = { group, nodeCount: removed.size, pendingCount, parentId: roots[0].parent!.id };
+        return verify;
+      },
+    );
+    return { ...receipt!, snapshot };
   }
   async paste(
     key: string,
@@ -1424,22 +1644,33 @@ export class DocumentStore {
     d.root = next;
     return true;
   }
-  async undo(
-    key: string,
-    expected: Version,
-    sessionId: string,
-    redo = false,
-    aiOnly = false,
-  ): Promise<Snapshot> {
-    return this.transaction(key, expected, sessionId, 'human', (d) => {
-      const h = d.history[redo ? d.cursor : d.cursor - 1];
-      if (!h || (aiOnly && h.label !== 'AI'))
-        throw new MindError('HISTORY', '没有可撤销的对应修改');
-      d.root = h.patch
-        ? applyPatch(d.root, h.patch, redo)
-        : structuredClone(redo ? h.after : h.before);
-      d.cursor += redo ? 1 : -1;
-    });
+  async undo(key: string, expected: Version, sessionId: string, redo = false, aiOnly = false) {
+    let redoneDeletion: Pick<DeletionReceipt, 'nodeCount' | 'pendingCount'> | undefined;
+    const snapshot = await this.transaction(
+      key,
+      expected,
+      sessionId,
+      'human',
+      async (d, source) => {
+        const h = d.history[redo ? d.cursor : d.cursor - 1];
+        if (!h || (aiOnly && h.label !== 'AI'))
+          throw new MindError('HISTORY', '没有可撤销的对应修改');
+        let review;
+        if (redo && h.id.startsWith('delete:') && h.patch) {
+          const removed = new Set(
+            h.patch.changes.filter((c) => c.before && !c.after).map((c) => c.id),
+          );
+          review = await this.reviewDeletion(key, sessionId, source, removed);
+          redoneDeletion = { nodeCount: removed.size, pendingCount: review.pendingCount };
+        }
+        d.root = h.patch
+          ? applyPatch(d.root, h.patch, redo)
+          : structuredClone(redo ? h.after : h.before);
+        d.cursor += redo ? 1 : -1;
+        return foldHistory(h) ? foldChange : review?.verify;
+      },
+    );
+    return { ...snapshot, redoneDeletion };
   }
   async decide(
     key: string,
@@ -1458,7 +1689,6 @@ export class DocumentStore {
       const queues = await this.reviewFiles(key, sessionId, snapshot);
       const batch = queues.batches.find((b) => b.id === batchId);
       const receipts = new Map(reviewed.map((r) => [r.id, r.digest]));
-      const ids = [...receipts.keys()];
       const entries = batch?.entries.filter((e) => receipts.has(e.id)) ?? [];
       if (
         !entries.length ||
@@ -1469,8 +1699,9 @@ export class DocumentStore {
         throw new MindError('SUGGESTION', '该条建议已处理，请刷新建议列表');
       if (entries.some((entry) => token(JSON.stringify(entry)) !== receipts.get(entry.id)))
         throw new MindError('CONFLICT', '待审建议的内容已经改变，请重新核对后再处理');
-      const handFile = queues.metadata;
-      const hand = handFile.drafts.filter((r) => r.batchId === batchId && receipts.has(r.id));
+      const hand = queues.metadata.drafts.filter(
+        (r) => r.batchId === batchId && receipts.has(r.id),
+      );
       if (
         hand.some(
           (r) =>
@@ -1478,62 +1709,182 @@ export class DocumentStore {
         )
       )
         throw changedDraft();
-      const receipt = { batchId, ids };
-      const sources = queues.files.filter((file) =>
-        file.batches.some((b) => b.id === batchId && b.entries.some((e) => receipts.has(e.id))),
+      return this.commitDecision(
+        key,
+        sessionId,
+        snapshot,
+        queues,
+        new Map([[batchId, entries]]),
+        adopt,
+        edit,
       );
-      const dismiss = async () => {
-        for (const file of sources)
-          await this.saveSuggestions(file, pendingBatches(file.stored, receipt), sessionId);
-      };
-      const clearDrafts = async () => {
-        const editions = { ...handFile.editions };
-        const keys = ids.map((id) => reviewKey(batchId, id));
-        if (!hand.length && !keys.some((k) => editions[k])) return;
-        keys.forEach((k) => delete editions[k]);
-        try {
-          await this.disk.write(
-            handFile.path,
-            JSON.stringify({ drafts: handFile.drafts.filter((r) => !hand.includes(r)), editions }),
-            handFile.raw,
-            sessionId,
-          );
-        } catch {
-          // The queue decision already committed. Orphan metadata grants no access.
-        }
-      };
-      if (!adopt) {
-        await dismiss();
-        await clearDrafts();
-        return snapshot;
-      }
-      const operations = adoptionOperations(snapshot.document.root, entries, edit);
-      let next = snapshot.document.root;
-      // A saved batch can span several tool calls. All chunks are applied to
-      // an in-memory tree and share one guarded save and one undo entry.
-      for (let start = 0; start < operations.length; start += 1000)
-        next = applyOperations(next, operations.slice(start, start + 1000));
-      const d = this.editableDocument(snapshot.text);
-      if (!this.recordChange(d, next, crypto.randomUUID(), 'AI')) {
-        await dismiss();
-        await clearDrafts();
-        return snapshot;
-      }
-      const commit = await this.prepare(key, snapshot.text, sessionId);
-      // Capture BOTH originals before compacting the preceding adoption receipt.
-      await this.protectOriginals(key, sessionId, snapshot.text, d, sources);
-      for (const file of queues.files) {
-        if (file.corrupt) continue;
-        const pending = pendingBatches(file.stored, snapshot.document.lastAdoption);
-        if (pending !== file.stored) await this.saveSuggestions(file, pending, sessionId);
-        else if (file.text !== (await this.disk.read(file.path)))
-          throw new MindError('CONFLICT', '待审建议已被其他程序修改');
-      }
-      d.lastAdoption = receipt;
-      const saved = await this.save(key, sessionId, commit, d);
-      await clearDrafts();
-      return saved;
     });
+  }
+  async decideBulk(
+    key: string,
+    expected: Version,
+    sessionId: string,
+    targets: BulkTarget[],
+    adopt: boolean,
+    signal?: AbortSignal,
+  ) {
+    let reviewed = targets;
+    // A revision owns the manuscript until its turn ends. Retain the exact clicked
+    // receipts and exclusions, then recheck the others without holding the serial queue.
+    const attempt = () =>
+      this.serial(key, async () => {
+        signal?.throwIfAborted();
+        const snapshot = await this.read(key);
+        this.checkVersion(snapshot, expected);
+        const queues = await this.reviewFiles(key, sessionId, snapshot);
+        const revisions = this.revising(key);
+        const { accepted, skipped, exclusions } = planBulkReview(
+          snapshot.document.root,
+          queues.batches.filter((b) => !queues.ambiguous.has(b.id)),
+          reviewed,
+          queues.metadata.drafts,
+          revisions,
+          (entry) => token(JSON.stringify(entry)),
+        );
+        const handled = [...accepted.values()].reduce((sum, entries) => sum + entries.length, 0);
+        if (!handled) return { snapshot, decision: { handled, skipped } };
+        const owner = [...this.protections.values()].find(
+          (p) => p.scope.key === key && p.scope.revisions && this.scopes.has(p.scope.sessionId),
+        );
+        if (owner && !owner.scope.cancelled && !owner.unlocked.signal.aborted) {
+          reviewed = reviewed.map((r) => ({
+            ...r,
+            skip: exclusions.get(reviewKey(r.batchId, r.id)),
+          }));
+          return { wait: once(owner.unlocked.signal, 'abort', { signal }) };
+        }
+        this.assertWrite(key, sessionId, 'human');
+        const saved = await this.commitDecision(
+          key,
+          sessionId,
+          snapshot,
+          queues,
+          accepted,
+          adopt,
+          undefined,
+          signal,
+        );
+        return { snapshot: saved, decision: { handled, skipped } };
+      });
+    for (;;) {
+      const result = await attempt();
+      if (result.snapshot) return result;
+      await result.wait;
+    }
+  }
+  private async commitDecision(
+    key: string,
+    sessionId: string,
+    snapshot: Snapshot,
+    queues: Awaited<ReturnType<DocumentStore['reviewFiles']>>,
+    groups: Map<string, Suggestion[]>,
+    adopt: boolean,
+    edit?: SuggestionEdit,
+    signal?: AbortSignal,
+  ) {
+    const receipts = Array.from(groups, ([batchId, entries]) => ({
+      batchId,
+      ids: entries.map((e) => e.id),
+    }));
+    const keys = new Set(receipts.flatMap((r) => r.ids.map((id) => reviewKey(r.batchId, id))));
+    const sources = queues.files.filter((file) =>
+      file.batches.some((b) => b.entries.some((e) => keys.has(reviewKey(b.id, e.id)))),
+    );
+    const handFile = queues.metadata;
+    const clearDrafts = async () => {
+      const drafts = handFile.drafts.filter((r) => !keys.has(reviewKey(r.batchId, r.id)));
+      if (drafts.length === handFile.drafts.length && ![...keys].some((k) => handFile.editions[k]))
+        return;
+      const editions = { ...handFile.editions };
+      keys.forEach((k) => delete editions[k]);
+      try {
+        await this.disk.write(
+          handFile.path,
+          JSON.stringify({ drafts, editions }),
+          handFile.raw,
+          sessionId,
+        );
+      } catch {
+        // The queue decision already committed. Orphan metadata grants no access.
+      }
+    };
+    const verifyDecision = async () => {
+      signal?.throwIfAborted();
+      if (handFile.raw !== (await this.disk.read(handFile.path))) throw changedDraft();
+      if (snapshot.text !== (await this.disk.read(key)))
+        throw new MindError('CONFLICT', '主稿已更新，请重新核对建议。');
+    };
+    const dismiss = async () => {
+      for (const file of sources)
+        await this.saveSuggestions(
+          file,
+          pendingBatches(file.stored, receipts[0], receipts.slice(1)),
+          sessionId,
+          undefined,
+          signal,
+          verifyDecision,
+          true,
+        );
+      await clearDrafts();
+      return snapshot;
+    };
+    if (!adopt) return dismiss();
+    const operations = adoptionOperations(
+      snapshot.document.root,
+      [...groups.values()].flat(),
+      edit,
+    );
+    let next = snapshot.document.root;
+    for (let start = 0; start < operations.length; start += 1000)
+      next = applyOperations(next, operations.slice(start, start + 1000));
+    const d = this.editableDocument(snapshot.text);
+    if (!this.recordChange(d, next, crypto.randomUUID(), 'AI')) return dismiss();
+    const commit = await this.prepare(key, snapshot.text, sessionId);
+    await this.protectOriginals(key, sessionId, snapshot.text, d, sources);
+    for (const file of queues.files) {
+      if (file.corrupt) continue;
+      const pending = pendingBatches(file.stored, d.lastAdoption, d.additionalAdoptions);
+      if (pending !== file.stored) {
+        file.text = await this.saveSuggestions(file, pending, sessionId);
+        file.stored = pending;
+      } else if (file.text !== (await this.disk.read(file.path)))
+        throw new MindError('CONFLICT', '待审建议已被其他程序修改');
+    }
+    await verifyDecision();
+    d.lastAdoption = receipts[0];
+    if (receipts.length > 1) d.additionalAdoptions = receipts.slice(1);
+    else delete d.additionalAdoptions;
+    const saved = await this.save(
+      key,
+      sessionId,
+      commit,
+      d,
+      () => signal?.throwIfAborted(),
+      signal,
+    );
+    // Archived hosts understand the first receipt. Compact the others after the guarded commit.
+    // If interrupted, the optional receipts still cover the entire chapter on the next open.
+    if (d.additionalAdoptions) {
+      try {
+        for (const file of sources) {
+          const pending = pendingBatches(file.stored, undefined, d.additionalAdoptions);
+          if (pending !== file.stored) await this.saveSuggestions(file, pending, sessionId);
+        }
+      } catch (error) {
+        throw new MindError(
+          'SUGGESTION',
+          '本次采用已写入主稿，可一步撤销。待审文件整理未完成，回退版本前请保留主稿和 .mindwrite/。' +
+            (error instanceof Error ? ' ' + error.message : ''),
+        );
+      }
+    }
+    await clearDrafts();
+    return saved;
   }
   async setProfile(
     key: string,
@@ -1564,7 +1915,7 @@ export class DocumentStore {
     expected: Version,
     sessionId: string,
     actor: 'human' | 'ai',
-    mutate: (d: MindDocument, source: Snapshot) => boolean | void | Promise<boolean | void>,
+    mutate: (d: MindDocument, source: Snapshot) => MutationResult | Promise<MutationResult>,
     authorization?: { scope?: Scope; signal: AbortSignal },
   ): Promise<Snapshot> {
     return this.serial(key, async () => {
@@ -1584,11 +1935,21 @@ export class DocumentStore {
       const d = this.editableDocument(previous);
       this.checkVersion({ revision: d.revision, token: token(previous) }, expected);
       const source = { document: d, revision: d.revision, token: expected.token, text: previous };
-      if ((await mutate(d, source)) === false) return source;
+      const change = await mutate(d, source);
+      if (change === false) return source;
       check();
       const commit = await this.prepare(key, previous, sessionId);
       await this.protectOriginals(key, sessionId, previous, d);
-      return this.save(key, sessionId, commit, d, check, authorization?.signal);
+      if (typeof change === 'function') await change();
+      return this.save(
+        key,
+        sessionId,
+        commit,
+        d,
+        check,
+        authorization?.signal,
+        change === foldChange ? expected.token : undefined,
+      );
     });
   }
   private async save(
@@ -1598,16 +1959,30 @@ export class DocumentStore {
     d: MindDocument,
     check?: () => void,
     signal?: AbortSignal,
+    previousFoldToken?: string,
   ) {
     const last = d.history.at(-1);
     const removed = trimHistory(
       d.history,
-      !!last?.id.startsWith('paste:') || (!!d.lastAdoption && last?.label === 'AI'),
+      last?.label === foldLabel ||
+        !!last?.id.startsWith('paste:') ||
+        !!last?.id.startsWith('delete:') ||
+        (!!d.lastAdoption && last?.label === 'AI'),
     );
     d.cursor = Math.max(0, d.cursor - removed);
     if (removed) d.historyLimited = true;
+    if (d.deletedReviewTargets?.length) {
+      // A restored target needs its marker only while a previous reader could redo that deletion.
+      const live = new Set(flatten(d.root).map((r) => r.node.id));
+      for (const h of d.history.slice(d.cursor))
+        for (const c of h.patch?.changes ?? []) if (c.before && !c.after) live.delete(c.id);
+      d.deletedReviewTargets = d.deletedReviewTargets.filter((id) => !live.has(id));
+      if (!d.deletedReviewTargets.length) delete d.deletedReviewTargets;
+    }
     d.revision++;
     const text = JSON.stringify(d, null, 2) + '\n';
+    const nextToken = token(text);
+    if (previousFoldToken) await this.prepareFoldQuotes?.(key, previousFoldToken, nextToken);
     this.cache.delete(key);
     try {
       await commit(text, check, signal);
@@ -1628,6 +2003,6 @@ export class DocumentStore {
       this.onIntegrityAlert?.(sessionId, alert);
       throw new MindError('WRITE_UNVERIFIED', message);
     }
-    return { document: d, revision: d.revision, token: token(text), text };
+    return { document: d, revision: d.revision, token: nextToken, text };
   }
 }
