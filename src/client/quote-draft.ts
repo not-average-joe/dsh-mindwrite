@@ -14,37 +14,6 @@ export type ProjectedCards = Map<
   { sessionId: string; owner: string; grant: ResolvedQuote; inserted: boolean }
 >;
 
-/** DSH publishes expanded clipboard text, but accepts caret positions in chip units. */
-export function startInstructionLine(actions: InputActions, state: InputState) {
-  const { end, draftRev } = actions.captureInsertion();
-  if (state.phase !== 'plain' || state.draftRev !== draftRev) return;
-  const place = (at: number, text = '') =>
-    actions.insertText(text, { start: at, end: at, draftRev });
-  let last = end;
-  // Most inserts already leave the caret at the end. When focus restored an earlier
-  // position, find the final valid collapsed span. Empty edits only move the selection.
-  if (place(last + 1)) {
-    last++;
-    let upper = state.draft.length;
-    while (last < upper) {
-      const at = Math.ceil((last + upper) / 2);
-      if (place(at)) last = at;
-      else upper = at - 1;
-    }
-  }
-  if (state.draft.endsWith('\n ')) {
-    place(last - 1);
-    return;
-  }
-  // Chromium paints the caret before a terminal LF in a pre-wrapped text node.
-  // Keep a space on the new line and place the caret before it. DSH trims it on send.
-  const suffix = state.draft.endsWith('\n') ? ' ' : '\n ';
-  if (place(last, suffix)) {
-    const at = last + suffix.length - 1;
-    actions.insertText('', { start: at, end: at, draftRev: actions.captureInsertion().draftRev });
-  }
-}
-
 export function draftQuotes(doc: DraftSnapshot) {
   const atoms = [
     ...(doc.quotes ?? []),
@@ -97,18 +66,119 @@ export function collapseToDraftEnd(actions: InputActions, draft: ComposerDraft) 
   return actions.insertText('', { start: end, end, draftRev: draft.state.draftRev });
 }
 
+// An ordinary space has no identity in a DSH draft. Keep receipts only for spaces
+// witnessed at insertion, and rebase their UTF-16 positions across observed edits.
+type SpaceReceipts = { document: DraftSnapshot; marks: Map<number, string> };
+const cardSpaces = new WeakMap<InputActions, SpaceReceipts>();
+
+function changedSpan(old: string, current: string, caret: number) {
+  // Where adjacent spaces are identical, the live caret distinguishes deleting
+  // the plugin's space from deleting the author's next space.
+  let start = caret - Math.max(0, current.length - old.length);
+  let oldEnd = caret - (current.length - old.length);
+  if (
+    start >= 0 &&
+    oldEnd >= start &&
+    old.slice(0, start) === current.slice(0, start) &&
+    old.slice(oldEnd) === current.slice(caret)
+  )
+    return { start, oldEnd };
+  start = 0;
+  while (start < old.length && old[start] === current[start]) start++;
+  oldEnd = old.length;
+  let newEnd = current.length;
+  while (oldEnd > start && newEnd > start && old[oldEnd - 1] === current[newEnd - 1]) {
+    oldEnd--;
+    newEnd--;
+  }
+  return { start, oldEnd };
+}
+
+export function observeCardSpaces(actions: InputActions, draft: ComposerDraft) {
+  const previous = cardSpaces.get(actions);
+  const text = draft.document.text;
+  if (!previous || draft.state.draft !== text || previous.document.text === text) return false;
+  const old = previous.document.text;
+  const caret = actions.captureInsertion();
+  const atoms = draftQuotes(draft.document).atoms;
+  let cursor = caret.end;
+  for (const a of atoms) {
+    if (a.offset >= cursor) break;
+    cursor += a.length - 1;
+  }
+  const { start, oldEnd } = changedSpan(
+    old,
+    text,
+    caret.draftRev === draft.state.draftRev ? cursor : -1,
+  );
+  const marks = new Map<number, string>();
+  let orphan: number | undefined;
+  for (const [offset, signed] of previous.marks) {
+    const next =
+      offset < start ? offset : offset >= oldEnd ? offset + text.length - old.length : -1;
+    if (text[next] !== ' ') continue;
+    if (draft.document.quotes?.some((q) => q.text === signed && q.offset < next)) {
+      marks.set(next, signed);
+    } else if (
+      previous.document.quotes?.some(
+        (q) =>
+          q.text === signed &&
+          q.offset + q.length <= offset &&
+          old.slice(0, q.offset) + old.slice(q.offset + q.length) === text,
+      )
+    ) {
+      // The host normally removes the separator together with the chip. A selection
+      // deletion can remove just the chip. Only clean up that exact observed edit.
+      orphan = next;
+    }
+  }
+  if (marks.size) cardSpaces.set(actions, { document: draft.document, marks });
+  else cardSpaces.delete(actions);
+  if (orphan === undefined || draft.state.phase !== 'plain') return false;
+  const at = composerOffset(orphan, atoms);
+  return actions.insertText('', { start: at, end: at + 1, draftRev: draft.state.draftRev });
+}
+
+function readCardDraft(read: () => ComposerDraft | undefined, actions: InputActions) {
+  let draft = read();
+  if (draft && observeCardSpaces(actions, draft)) draft = read();
+  return draft?.state.phase === 'plain' && draft.document.text === draft.state.draft
+    ? draft
+    : undefined;
+}
+
+// Writing actions append directly after a trailing Mindwrite card. Other drafts
+// keep the host's normal paragraph-append behavior.
+export function appendCardInstruction(
+  actions: InputActions | undefined,
+  draft: ComposerDraft | undefined,
+  prompt: string,
+) {
+  if (!actions?.insertText || !draft) return;
+  const { atoms, targets } = draftQuotes(draft.document);
+  const last = targets.findLast((t) => t.native);
+  const tail = draft.document.text.slice(last?.end ?? 0);
+  const separator =
+    last && /^\s*$/.test(tail) ? (tail ? '' : ' ') : draft.document.text ? '\n' : '';
+  if (draft.state.phase !== 'plain' || draft.state.draft !== draft.document.text) return false;
+  const end = composerOffset(draft.document.text.length, atoms);
+  return actions.insertText(separator + prompt, {
+    start: end,
+    end,
+    draftRev: draft.state.draftRev,
+  });
+}
+
 /** Place one native card before its next retained neighbor, or at the end of the draft.
- * Remove only a separator observed being created by this exact insertion. Existing
- * whitespace, including a matching separator typed by the author, stays byte-for-byte intact. */
+ * Retain one spacer when the following text does not already start with whitespace. */
 export function insertSelectionCard(
   read: () => ComposerDraft | undefined,
   actions: InputActions,
   card: BlockQuote,
   before?: string,
 ) {
-  const draft = read();
-  if (!draft || draft.state.phase !== 'plain' || draft.document.text !== draft.state.draft)
-    return false;
+  const draft = readCardDraft(read, actions);
+  if (!draft) return false;
   const next = before && draft.document.quotes?.find((q) => q.text === before);
   const offset = next ? next.offset : draft.document.text.length;
   const atoms = draftQuotes(draft.document).atoms;
@@ -164,12 +234,24 @@ export function insertSelectionCard(
       if (edit(after, position, position + 1 + separator)) removeAnchor(anchoredText);
       return false;
     }
+    const wanted = /^\s/.test(suffix) ? '' : ' ';
     const trim = separator + anchor.length;
-    if (trim && !edit(after, position + 1, position + 1 + trim)) return false;
-    return removeAnchor(
-      head + text.slice(atom.offset, atom.offset + atom.length) + tail.slice(trim),
-      anchor.length,
-    );
+    if (tail.slice(0, trim) !== wanted && !edit(after, position + 1, position + 1 + trim, wanted))
+      return false;
+    const raw = text.slice(atom.offset, atom.offset + atom.length);
+    if (!removeAnchor(head + raw + wanted + suffix, anchor.length)) return false;
+    const final = read();
+    if (!final || final.document.text !== prefix + raw + wanted + suffix) return false;
+    if (wanted) {
+      observeCardSpaces(actions, final);
+      const receipt = cardSpaces.get(actions) ?? {
+        document: final.document,
+        marks: new Map<number, string>(),
+      };
+      receipt.marks.set(offset + raw.length, atom.text);
+      cardSpaces.set(actions, receipt);
+    }
+    return true;
   }
   return false;
 }
@@ -200,9 +282,8 @@ export function clearSelectionCards(
   grants: ResolvedQuote[],
   keep: ResolvedQuote[] = [],
 ) {
-  const initial = read();
-  if (!initial || initial.document.text !== initial.state.draft || initial.state.phase !== 'plain')
-    return false;
+  const initial = readCardDraft(read, actions);
+  if (!initial) return false;
   const matches = selectionAtoms(initial.document, grants);
   const retained = new Set(keep.map((q) => q.code));
   const remove = matches.filter(({ grant }) => !retained.delete(grant.code));
@@ -215,9 +296,19 @@ export function clearSelectionCards(
       !selectionAtoms(live.document, [grant]).some(({ atom: q }) => q.offset === atom.offset)
     )
       return false;
-    const start = composerOffset(atom.offset, draftQuotes(live.document).atoms);
-    if (!actions.insertText('', { start, end: start + 1, draftRev: live.state.draftRev }))
-      return false;
+    observeCardSpaces(actions, live);
+    const atoms = draftQuotes(live.document).atoms;
+    const start = composerOffset(atom.offset, atoms);
+    const after = atom.offset + atom.length;
+    const nextAtom = atoms.find((a) => a.offset >= after);
+    const spacer = [...(cardSpaces.get(actions)?.marks ?? [])].find(
+      ([offset, signed]) =>
+        signed === atom.text && offset >= after && (!nextAtom || offset < nextAtom.offset),
+    );
+    // If text was typed between chip and separator, preserve it in the same revision-guarded edit.
+    const kept = spacer ? live.document.text.slice(after, spacer[0]) : '';
+    const end = start + 1 + (spacer ? kept.length + 1 : 0);
+    if (!actions.insertText(kept, { start, end, draftRev: live.state.draftRev })) return false;
   }
   return true;
 }

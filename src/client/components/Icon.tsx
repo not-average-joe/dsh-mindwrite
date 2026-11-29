@@ -26,6 +26,7 @@ const paths = {
   child: 'M5 3v10a2 2 0 0 0 2 2h11M14 10l5 5-5 5',
   sibling: 'M4 6h15M4 12h9M4 18h6M18 13v8M14 17h8',
   moveTo: 'M3 7V5h7l2 3h9v11H3v-5M2 11h11m-3-3 3 3-3 3',
+  reorder: 'M7 20V4m-4 4 4-4 4 4M17 4v16m-4-4 4 4 4-4',
   map: 'M3 10h5v4H3zM16 3h5v5h-5zM16 16h5v5h-5zM8 12h4V6h4M12 12v6h4',
   comparison: 'M3 4h18v16H3zM12 4v16M6 9h3M15 9h3M6 14h3M15 14h3',
   selection: 'M8 3H3v5M16 3h5v5M3 16v5h5M21 16v5h-5M7 12l3 3 6-7',

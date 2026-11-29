@@ -130,11 +130,9 @@ export function makeScopeQuote(
   const summary = quoteSummary(root, item.nodeId, scheme, profile, true);
   const node = model.nodes(item)[0];
   const stats = model.measure(item);
-  const access = item.readOnly ? '只读' : '可改';
   const location = item.scopeKind === 'document' ? '整稿' : summary.label || summary.body;
   const label =
-    access +
-    ' · ' +
+    (item.readOnly ? '只读 · ' : '') +
     location +
     (item.paragraph
       ? `第${item.paragraph}段`
@@ -253,6 +251,8 @@ export const sentQuoteRule: UserTextRule<'mindwrite-quote'> = {
     for (const { raw, start, canonical, reference } of quoteLines(text)) {
       if (start < from || !canonical) continue;
       let display = canonical.slice(0, canonical.lastIndexOf('〔')).trimEnd();
+      // Only the presentation changes; grant lookup still uses the complete signed line.
+      if (canonical.includes('〔导图·')) display = display.replace(/^可改 · /u, '');
       if (reference && display.startsWith('? '))
         display = display.replace(' · 仅作参考 ', ' ') + ' · 仅作参考';
       return {

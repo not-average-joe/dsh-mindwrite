@@ -9,12 +9,7 @@ import { quoteItem } from '../previous-quotes.ts';
 import { itemKey, type SelectionItem } from '../selection.ts';
 import { documentKey, type EditorProps } from '../types.ts';
 import type { EditorController } from './useEditor.ts';
-import {
-  selectionAtoms,
-  draftQuotes,
-  startInstructionLine,
-  type ComposerDraft,
-} from '../quote-draft.ts';
+import { selectionAtoms, draftQuotes, type ComposerDraft } from '../quote-draft.ts';
 
 const noInput = () => '';
 const selectDraft = (s: InputState) => s.draft;
@@ -272,10 +267,31 @@ export function useBlockQuotes(c: EditorController, composer: EditorProps, cover
           } else if (refresh) c.setNotice(c.t('quoteUpdated'));
         }
       } else {
+        const before = composer.readInput?.(composer.sessionId);
+        const caret = before?.phase === 'plain' ? actions?.captureInsertion() : undefined;
         const accepted = actions?.insertQuote(next.text, next.summary);
         if (accepted) {
           const state = composer.readInput?.(composer.sessionId);
-          if (state) startInstructionLine(actions!, state);
+          // Without semantic spans the native control owns insertion/removal. rc.3
+          // inserts a chip and one space at the old selection end.
+          if (state?.phase === 'plain' && caret && caret.draftRev === before?.draftRev) {
+            const raw = '> ' + next.text + ' ';
+            const offset = state.draft.indexOf(raw);
+            const tail = state.draft.slice(offset + raw.length);
+            const end = caret.end + 2;
+            // If the insertion already faced author whitespace, discard only the
+            // extra host-created separator proven by this exact text change.
+            if (
+              offset >= 0 &&
+              /^\s/.test(tail) &&
+              state.draft.slice(0, offset) + tail === before.draft
+            ) {
+              actions!.insertText('', { start: end - 1, end, draftRev: state.draftRev });
+            }
+            const revision = composer.readInput?.(composer.sessionId)?.draftRev;
+            if (revision !== undefined)
+              actions!.insertText('', { start: end, end, draftRev: revision });
+          }
           setFallback(undefined);
         } else {
           setFallback(next);
@@ -373,9 +389,10 @@ export function useBlockQuotes(c: EditorController, composer: EditorProps, cover
   );
   const addReview = (pin: RevisionPin) => add(pin.id, 'review-quote', undefined, pin);
   return {
+    composition: selection.composition,
+    phase,
     awaiting: selection.awaiting,
     repeat: selection.repeat,
-    confirm: selection.confirm,
     quotes,
     quotedItems,
     add,

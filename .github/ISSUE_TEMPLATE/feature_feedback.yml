@@ -32,6 +32,6 @@ body:
     id: proposal
     attributes:
       label: 期望的结果 / Desired outcome
-      description: 请指出想改进的操作，例如选择改写范围、向对话草稿添加要求，或在原文逐条审阅。 / Describe the change you would like when choosing a rewrite scope, adding instructions to a chat draft, or reviewing edits in place.
+      description: 请指出想改进的操作，例如选择改写范围、发送写作要求，或在原文逐条审阅。 / Describe the change you would like when choosing a rewrite scope, sending a writing instruction, or reviewing edits in place.
     validations:
       required: true

@@ -20,7 +20,7 @@ export interface Snapshot extends ProfileFields {
   canRedo: boolean;
   redoDeletion?: { group: string; target: string };
   redoneDeletion?: Pick<DeletionReceipt, 'nodeCount' | 'pendingCount'>;
-  deletionReviews?: Pick<State, 'suggestions' | 'suggestionToken' | 'queueNotice'>;
+  deletionReviews?: Pick<State, 'suggestions' | 'suggestionToken' | 'queueNotice' | 'queueWarning'>;
   lastAi: boolean;
   adoptionId?: string;
   undoAdoptionId?: string;
@@ -43,6 +43,7 @@ export interface State {
   suggestionToken?: string;
   progress?: { stamp: string; batch: ReviewedBatch; unchanged: string[] };
   queueNotice?: string | null;
+  queueWarning?: boolean;
   scope?: {
     mode: string;
     ids: string[];
@@ -57,6 +58,10 @@ export interface EditorProps {
   useInput?: <T>(select: (state: InputState) => T) => T;
   inputActions?: InputActions;
   bindSessionChat?: (sessionId: string) => import('./session-chat.ts').SessionChatHost;
+  bindComposerBlock?: (
+    sessionId: string,
+    removedReason: string,
+  ) => import('./session-chat.ts').SnapshotSource<string>;
   readInput?: (sessionId: string) => InputState | undefined;
   readComposer?: (sessionId: string) => ComposerDraft | undefined;
   writingBridge?: import('./components/WritingActions.tsx').WritingBridge;

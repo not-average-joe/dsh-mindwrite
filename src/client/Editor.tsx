@@ -25,6 +25,7 @@ import { Settings } from './components/Settings.tsx';
 import { ConflictReview } from './components/ConflictReview.tsx';
 import { ReviewProvider, AppliedHistory } from './components/AiReview.tsx';
 import { DocumentTools } from './components/DocumentTools.tsx';
+import { EditorNotices } from './components/EditorNotices.tsx';
 import { PasteFeedback } from './components/PasteFeedback.tsx';
 import { WritingDock } from './components/WritingDock.tsx';
 
@@ -81,7 +82,11 @@ export function Editor(props: EditorProps) {
   }
   function target(e: React.SyntheticEvent) {
     const el = e.target as HTMLElement;
-    if (el.closest('input,textarea,select,[contenteditable=true],.mw-measure,.mw-inline-editor'))
+    if (
+      el.closest(
+        'input,textarea,select,[contenteditable=true],.mw-measure,.mw-inline-editor,.mw-inplace',
+      )
+    )
       return;
     const node = el.closest<HTMLElement>('[data-node-id]');
     return node && node.dataset.nodeId !== c.newHeading?.node.id ? node : undefined;
@@ -92,6 +97,7 @@ export function Editor(props: EditorProps) {
     const original =
       paragraph === undefined ? undefined : c.paragraphOriginal(el.dataset.nodeId, paragraph);
     if (paragraph !== undefined && original === undefined) return;
+    c.dismissFeedback();
     setMenu({
       id: el.dataset.nodeId,
       paragraph,
@@ -215,29 +221,6 @@ export function Editor(props: EditorProps) {
             <button onClick={c.discardDraft}>{c.t('discardDraft')}</button>
           </div>
         )}
-        {c.localError && (
-          <div className="mw-error" role="alert">
-            {c.localError}
-          </div>
-        )}
-        {c.pollHealth.message && !c.pollHealth.dismissed && (
-          <div className="mw-connection-error" role="status">
-            <Icon name="warning" />
-            <span>
-              {c.t('pollRetrying')}
-              <details>
-                <summary>
-                  <Icon name="right" />
-                  {c.t('details')}
-                </summary>
-                <pre>{c.pollHealth.message}</pre>
-              </details>
-            </span>
-            <button aria-label={c.t('close')} onClick={c.dismissPollError}>
-              <Icon name="close" />
-            </button>
-          </div>
-        )}
         <input
           type="file"
           ref={c.inputFile}
@@ -304,44 +287,6 @@ export function Editor(props: EditorProps) {
             </div>
           </form>
         )}
-        {c.queueNotice && (
-          <div className="mw-error mw-queue-notice" role="status">
-            {c.queueNotice}
-          </div>
-        )}
-        {(c.error || c.integrityAlert) &&
-          !(!c.integrityAlert && c.drawer === 'conflicts' && c.conflicts.length) && (
-            <div className="mw-error" role="alert">
-              <span>{c.integrityAlert?.message || c.error}</span>
-              {c.errorDetails && (
-                <details className="mw-error-details">
-                  <summary>
-                    <Icon name="right" />
-                    {c.t('details')}
-                  </summary>
-                  <pre>{c.errorDetails}</pre>
-                </details>
-              )}
-              {c.error && (
-                <button aria-label={c.t('close')} onClick={() => c.setError('')}>
-                  <Icon name="close" />
-                </button>
-              )}
-              {c.integrityAlert?.kind === 'staging' && (
-                <>
-                  <ActionButton editor={c} label="retryStaging" action={c.retryStaging} />
-                  <ActionButton editor={c} label="cancel" action={c.cancelAi} />
-                </>
-              )}
-              {c.hasDraft && (
-                <>
-                  <small>{c.t('savingHint')}</small>
-                  <ActionButton editor={c} label="retryDraft" action={c.retryDraft} />
-                  <ActionButton editor={c} label="discardDraft" action={c.discardDraft} />
-                </>
-              )}
-            </div>
-          )}
         {(c.snapshot || c.loaded) &&
           !c.creating &&
           !c.navigation.hasContent &&
@@ -401,7 +346,7 @@ export function Editor(props: EditorProps) {
           <>
             <Diagnostics key={c.snapshot.path} editor={c} />
             <NavigationBar editor={c} />
-            {(!c.notice || c.pasteFeedback?.stage === 'section') && <PasteFeedback editor={c} />}
+            <PasteFeedback editor={c} />
             {hasWorkspace && (
               <main className="mw-workspace">
                 {c.view === 'map' && <MindMapView editor={c} openMenu={show} />}
@@ -449,59 +394,11 @@ export function Editor(props: EditorProps) {
           {c.t('loadingDocument')}
         </div>
       )}
-      <div
-        className={c.notice || c.deletion || c.moved ? 'mw-notice' : 'mw-sr-only'}
-        role="status"
-        aria-atomic="true"
-      >
-        {c.notice && <span>{c.notice}</span>}
-        {c.moved && (
-          <>
-            <span>{c.t('dropMoved').replace('{name}', () => c.moved!.title)}</span>
-            <ActionButton
-              editor={c}
-              label="undo"
-              className="mw-primary"
-              disabled={c.locked}
-              action={() => c.history(false, false, c.moved!.token)}
-            />
-          </>
-        )}
-        {c.deletion && (
-          <>
-            <span>
-              {c
-                .t(c.deletion.pendingCount ? 'deletedWithPending' : 'deletedCount')
-                .replace('{n}', String(c.deletion.nodeCount))
-                .replace('{pending}', String(c.deletion.pendingCount))}
-            </span>
-            <ActionButton
-              editor={c}
-              label="undo"
-              className="mw-primary"
-              disabled={c.locked}
-              action={() => c.history(false, false, c.deletion!.token)}
-            />
-          </>
-        )}
-        {cover && chatHost && c.notice === c.t('quotedInChat') && (
-          <ActionButton editor={c} label="chatReturn" action={revealSession} />
-        )}
-        {(c.notice || c.deletion || c.moved) && (
-          <button
-            type="button"
-            aria-label={c.t('close')}
-            onClick={() => {
-              if (c.deletion || c.moved) c.focusWithoutSelecting(c.editorElement.current);
-              c.setNotice('');
-              c.setDeletion(undefined);
-              c.setMoved(undefined);
-            }}
-          >
-            <Icon name="close" />
-          </button>
-        )}
-      </div>
+      <EditorNotices
+        key={documentKey(c.snapshot)}
+        editor={c}
+        revealSession={cover && chatHost ? revealSession : undefined}
+      />
     </section>
   );
 }

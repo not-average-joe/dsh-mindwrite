@@ -27,6 +27,7 @@ export function ActionButton({
   disabled = false,
   queueable = false,
   autoFocus,
+  title,
   icon,
   className,
 }: WithEditor & {
@@ -35,6 +36,7 @@ export function ActionButton({
   disabled?: boolean;
   queueable?: boolean;
   autoFocus?: boolean;
+  title?: string;
   icon?: React.ReactNode;
   className?: string;
 }) {
@@ -43,7 +45,7 @@ export function ActionButton({
       type="button"
       autoFocus={autoFocus}
       className={className}
-      title={c.t(label)}
+      title={title ?? c.t(label)}
       aria-label={c.t(label)}
       disabled={disabled || (c.busy && !queueable)}
       onClick={() =>

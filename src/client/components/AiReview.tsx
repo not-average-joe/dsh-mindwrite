@@ -1,14 +1,6 @@
-import React, {
-  useContext,
-  createContext,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  useMemo,
-} from 'react';
+import React, { useContext, createContext, useEffect, useRef, useState, useMemo } from 'react';
 import { useReviewDrafts } from '../hooks/useReviewDrafts.ts';
-import { composing } from '../keyboard.ts';
+import { InPlaceEditor } from './InPlaceEditor.tsx';
 import { reviewDiff, sourceChecks, type DiffSpan } from '../../review-diff.ts';
 import { stripNumber } from '../../numbering.ts';
 import { paragraphSelection } from '../../paragraphs.ts';
@@ -283,76 +275,20 @@ export function InlineProposal({ editor: c }: WithEditor) {
   const flow = usePaperReview()!;
   const { entry } = flow.current!;
   const value = proposalValue(entry, flow.edit);
-  const input = useRef<HTMLTextAreaElement>(null);
-  const ime = useRef(false),
-    ended = useRef(-Infinity);
-  useLayoutEffect(() => {
-    const el = input.current;
-    if (!el) return;
-    const resize = () => {
-      el.style.height = 'auto';
-      el.style.height = el.scrollHeight + 'px';
-    };
-    resize();
-
-    if (el.parentElement) {
-      let width = el.parentElement.clientWidth;
-      const widthObserver = new ResizeObserver(() => {
-        if (el.parentElement?.clientWidth !== width) {
-          width = el.parentElement!.clientWidth;
-          resize();
-        }
-      });
-      widthObserver.observe(el.parentElement);
-      return () => widthObserver.disconnect();
-    }
-  }, [value]);
-  useLayoutEffect(() => {
-    input.current?.focus({ preventScroll: true });
-    input.current?.scrollIntoView({ block: 'nearest' });
-  }, [flow.current?.key]);
   return (
-    <div
-      className="mw-inplace"
-      data-review-key={flow.current!.key}
-      data-node-id={entry.id}
-      onCompositionStart={() => {
-        ime.current = true;
-      }}
-      onCompositionEnd={() => {
-        ime.current = false;
-        ended.current = Date.now();
-      }}
-      onKeyDown={(e) => {
-        e.stopPropagation();
-        if (
-          ime.current ||
-          composing(e.nativeEvent) ||
-          Date.now() - ended.current < 60 ||
-          e.repeat ||
-          flow.disabled
-        )
-          return;
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          void c.perform(flow.cancel);
-        }
-        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-          e.preventDefault();
-          void c.perform(flow.adoptEdit);
-        }
-      }}
+    <InPlaceEditor
+      editor={c}
+      submitKey="Ctrl+Enter"
+      reviewKey={flow.current!.key}
+      nodeId={entry.id}
+      label={c.t('editSuggestion')}
+      value={typeof value === 'string' ? value : undefined}
+      onChange={(text) => void flow.change(text)}
+      disabled={flow.disabled}
+      onCancel={() => void c.perform(flow.cancel)}
+      onSubmit={() => void c.perform(flow.adoptEdit)}
     >
-      {typeof value === 'string' ? (
-        <textarea
-          aria-label={c.t('editSuggestion')}
-          rows={1}
-          ref={input}
-          value={value}
-          disabled={flow.disabled}
-          onChange={(e) => void flow.change(e.target.value)}
-        />
-      ) : (
+      {typeof value !== 'string' && (
         <TreeEdit
           editor={c}
           nodes={value}
@@ -361,25 +297,7 @@ export function InlineProposal({ editor: c }: WithEditor) {
         />
       )}
       {flow.draft && flow.draft.digest !== entry.digest && <small>{c.t('handDraftChanged')}</small>}
-      <div className="mw-inplace-tools">
-        <small>{c.t('editHere')}</small>
-        <button
-          aria-label={c.t('abandonEdited')}
-          disabled={flow.disabled}
-          onClick={() => void c.perform(flow.cancel)}
-        >
-          {c.t('cancel')} <kbd>Esc</kbd>
-        </button>
-        <button
-          aria-label={c.t('acceptEdited')}
-          className="mw-primary"
-          disabled={flow.disabled}
-          onClick={() => void c.perform(flow.adoptEdit)}
-        >
-          {c.t('useEdit')} <kbd>Ctrl+↵</kbd>
-        </button>
-      </div>
-    </div>
+    </InPlaceEditor>
   );
 }
 

@@ -3,7 +3,8 @@ import { margins } from '../../document-profile.ts';
 import React, { useMemo, useEffect, useLayoutEffect, useState, useRef } from 'react';
 import { reviewIndex, displayedReviews } from '../review-selection.ts';
 import { InlineProposal, usePaperReview } from './AiReview.tsx';
-import { InlineEditor } from './InlineEditor.tsx';
+import { PaperHover } from './PaperHover.tsx';
+import { PaperTextEditor } from './InlineEditor.tsx';
 import { numberedTitles } from '../../numbering.ts';
 import {
   projectPaper,
@@ -20,15 +21,7 @@ import { Icon } from './Icon.tsx';
 import { type WithEditor } from './toolbar.tsx';
 import { scopeMark, scopeSections, scopeWords } from '../scope-presentation.ts';
 import { isBranch } from '../../selection-scope.ts';
-function PaperLabel({
-  value,
-  scope = false,
-  spans,
-}: {
-  value: string;
-  scope?: boolean;
-  spans: PreviewParagraph['spans'];
-}) {
+function PaperScopeLabel({ value, spans }: { value: string; spans: PreviewParagraph['spans'] }) {
   const hint = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
     const chip = hint.current,
@@ -36,11 +29,10 @@ function PaperLabel({
     if (!chip || !paragraph || !paragraph.closest('.mw-paper')) return;
     const ink = document.createRange();
     ink.selectNodeContents(paragraph);
-    if (scope) ink.setStartAfter(chip);
-    else ink.setEndBefore(chip);
+    ink.setStartAfter(chip);
     const position = () => {
       const lines = Array.from(ink.getClientRects());
-      for (const edge of scope ? ['top', 'bottom'] : ['bottom']) {
+      for (const edge of ['top', 'bottom']) {
         chip.dataset.fits = edge;
         const box = chip.getBoundingClientRect();
         if (
@@ -60,13 +52,11 @@ function PaperLabel({
     const observer = new ResizeObserver(position);
     observer.observe(paragraph);
     return () => observer.disconnect();
-  }, [value, scope, spans]);
-  return scope ? (
+  }, [value, spans]);
+  return (
     <span ref={hint} className="mw-paper-scope" aria-hidden="true">
       {value}
     </span>
-  ) : (
-    <span ref={hint} className="mw-quote-hint" aria-hidden="true" data-hint={value} />
   );
 }
 
@@ -83,13 +73,24 @@ function PageParagraph({
   interaction,
   editor: c,
 }: WithEditor & { paragraph: PreviewParagraph; interaction?: PaperInteraction }) {
-  const [hover, setHover] = useState(false),
-    [focus, setFocus] = useState(false);
-  const hovered = !!interaction && c.drawer !== 'ai-review' && !c.locked && (hover || focus);
   const place = p.review,
     versions = p.versions ?? [];
   const ink = p.spans.map((span, i) => {
     const { tag, attrs } = paperRun(span);
+    if (
+      !p.review &&
+      p.kind === 'article' &&
+      i === 1 &&
+      p.spans[0].text === p.numberPrefix &&
+      p.bodyOffset === (p.numberPrefix?.length ?? 0) + span.text.length &&
+      span.text.startsWith('【')
+    ) {
+      return (
+        <span data-paper-title="" key={i}>
+          {span.text}
+        </span>
+      );
+    }
     return tag ? React.createElement(tag, { key: i, ...attrs }, span.text) : span.text;
   });
   const tools = versions.length > 1;
@@ -99,11 +100,6 @@ function PageParagraph({
       data-paragraph={p.paragraph}
       data-reading-body={!!p.bodyOrdinal || undefined}
       {...interaction}
-      data-hovered={interaction ? hovered : undefined}
-      onPointerEnter={interaction ? () => setHover(true) : undefined}
-      onPointerLeave={interaction ? () => setHover(false) : undefined}
-      onFocus={interaction ? () => setFocus(true) : undefined}
-      onBlur={interaction ? () => setFocus(false) : undefined}
       data-review-key={place?.item.key}
       data-kind={p.kind}
       data-depth={p.depth}
@@ -119,7 +115,7 @@ function PageParagraph({
         </span>
       )}
       {interaction?.['data-scope-badge'] && (
-        <PaperLabel value={interaction['data-scope-badge']} scope spans={p.spans} />
+        <PaperScopeLabel value={interaction['data-scope-badge']} spans={p.spans} />
       )}
       {(p.badge || tools) && (
         <span className="mw-paper-caption">
@@ -160,9 +156,6 @@ function PageParagraph({
       ) : (
         ink
       )}
-      {hovered && interaction && (
-        <PaperLabel value={interaction['data-quote-hint']} spans={p.spans} />
-      )}
     </p>
   );
 }
@@ -176,17 +169,17 @@ export function FullTextView({
   covered = false,
 }: QuoteProps & { covered?: boolean }) {
   const flow = usePaperReview();
+  const [pointer, setPointer] = useState<HTMLElement | null>(null);
+  const [focus, setFocus] = useState<HTMLElement | null>(null);
+  const target = pointer ?? focus;
+  const paperTarget = (el: EventTarget | null) =>
+    el instanceof Element ? el.closest<HTMLElement>('article p[data-fragment]') : null;
   const reviewing = c.drawer === 'ai-review';
   const pointerStart = useRef<{ x: number; y: number; pointerType: string }>();
   const live = useRef({ c, quotes });
   live.current = { c, quotes };
   const quoted = new Set(
     quotes.quotes.filter((q) => !q.reviewBatch).map((q) => quoteKey(q.nodeId, q.paragraph)),
-  );
-  const stale = new Set(
-    quotes.quotes
-      .filter((q) => !q.reviewBatch && q.stale)
-      .map((q) => quoteKey(q.nodeId, q.paragraph)),
   );
   if (quotes.canSync) {
     quoted.clear();
@@ -235,20 +228,11 @@ export function FullTextView({
           .filter(Boolean)
           .join(' · ')
       : undefined;
+    const selected =
+      activeOwners.some((i) => i.nodeId === id && i.paragraph === paragraph) ||
+      (!quotes.canSync && quoted.has(key));
     const hint = c.t(
-      place
-        ? 'inPlaceHint'
-        : stale.has(key)
-          ? 'staleSelectionHint'
-          : active &&
-              quotes.canSync &&
-              !activeOwners.some((i) => quotes.quotedItems.has(itemKey(i)))
-            ? 'dockParagraphHint'
-            : active
-              ? quoted.size > 1 && quotes.canSync
-                ? 'onlySelectHint'
-                : 'unquoteHint'
-              : 'quoteHint',
+      place ? 'inPlaceHint' : selected ? 'unquoteHint' : covered ? 'selectTextHint' : 'quoteHint',
     );
     const savedState = c.nodeStatus(id, p.bodyOrdinal ?? 'heading');
     const state = place
@@ -263,7 +247,7 @@ export function FullTextView({
       const { c, quotes } = live.current;
       if (place) return c.activatePaperSuggestion(place.item.key);
       c.navigation.markReading(id);
-      if (!quotes.canSync) {
+      if (!quotes.canSync && !covered) {
         void c.perform(() =>
           e ? quotes.copyOnly(id, paragraph) : quotes.add(id, undefined, paragraph),
         );
@@ -342,7 +326,10 @@ export function FullTextView({
         if (place || live.current.c.inlineEdit || e.ctrlKey || e.metaKey || e.shiftKey) return;
         const editor = live.current.c;
         const node = editor.rows.find((row) => row.node.id === id)?.node;
-        if (node) editor.beginInlineEdit(node, fragment, 'preview', { nodeId: id, paragraph });
+        const part = (e.target as HTMLElement)?.closest?.('[data-paper-title]')
+          ? undefined
+          : paragraph;
+        if (node) editor.beginInlineEdit(node, fragment, 'preview', editor.pickScope(id, part));
       },
       onKeyDown: (e: React.KeyboardEvent) => {
         if (
@@ -357,7 +344,7 @@ export function FullTextView({
           if (place) return;
           const { c } = live.current;
           const node = c.rows.find((row) => row.node.id === id)?.node;
-          if (node) c.beginInlineEdit(node, fragment, 'preview', { nodeId: id, paragraph });
+          if (node) c.beginInlineEdit(node, fragment, 'preview', c.pickScope(id, paragraph));
           return;
         }
         if (e.key !== 'Enter' && e.key !== ' ') return;
@@ -463,11 +450,21 @@ export function FullTextView({
   const editingKey = flow?.editing ? flow.current?.key : undefined;
   const pages = reflow || (c.inlineEdit && !layout.pages.length) ? [paragraphs] : layout.pages;
   const anchor = c.inlineEdit?.fragment;
+  // Official article layouts can print the number and title on the first body line.
+  // Whole-node commands still need an anchor there when no separate heading exists.
+  const editLine =
+    c.inlineEdit &&
+    (paragraphs.find(
+      (p) => !p.review && p.id === c.inlineEdit!.id && p.bodyOrdinal === c.inlineEdit!.paragraph,
+    ) ??
+      (c.inlineEdit.paragraph === undefined
+        ? paragraphs.find((p) => !p.review && p.id === c.inlineEdit!.id)
+        : undefined));
+  const editingLine = (p: PreviewParagraph) =>
+    !!editLine && p.id === editLine.id && p.paragraph === editLine.paragraph;
   const hasAnchor =
     anchor &&
-    pages.some((pp, page) =>
-      pp.some((p, i) => p.id === c.inlineEdit?.id && anchor === page + '/' + i),
-    );
+    pages.some((pp, page) => pp.some((p, i) => editingLine(p) && anchor === page + '/' + i));
   function render(p: PreviewParagraph, i: number, page: number) {
     const fragment = page + '/' + i;
     if (editingKey && p.review?.item.key === editingKey) {
@@ -485,11 +482,20 @@ export function FullTextView({
         </div>
       );
     }
-    if (!placed && !p.review && p.id === c.inlineEdit?.id && (!hasAnchor || anchor === fragment)) {
+    if (editingLine(p)) {
+      if (placed || (hasAnchor && anchor !== fragment)) return null;
       placed = true;
       return (
-        <div className="mw-paper-edit" data-node-id={p.id} data-kind={p.kind} key={p.id}>
-          <InlineEditor editor={c} heading={number} />
+        <div
+          className="mw-paper-edit mw-proposal-line"
+          data-node-id={p.id}
+          data-kind={p.kind}
+          data-depth={p.depth}
+          data-indent={p.indent}
+          data-centered={p.centered}
+          key={p.id}
+        >
+          <PaperTextEditor editor={c} heading={number} />
         </div>
       );
     }
@@ -507,9 +513,11 @@ export function FullTextView({
       editingKey,
       reflow,
       quoteState,
+      covered,
       c.navigation.items,
       quotes.canSync,
       c.inlineEdit,
+      c.inlineEdit && (c.busy || !!c.recovery),
       c.language,
       c.labels,
       c.locked,
@@ -548,6 +556,21 @@ export function FullTextView({
     }
     return () => parts.forEach((p) => p.removeAttribute('aria-current'));
   }, [current?.key, c.review.locate, layout.pages, paragraphs, reflow, layout.scale, c.drawer]);
+  const lastEdit = useRef<typeof c.inlineEdit>(undefined);
+  useLayoutEffect(() => {
+    const previous = lastEdit.current;
+    lastEdit.current = c.inlineEdit;
+    if (!previous || c.inlineEdit || !layout.viewport.current?.querySelectorAll) return;
+    const paper = layout.viewport.current;
+    if (document.activeElement !== document.body && !paper.contains(document.activeElement)) return;
+    const parts = Array.from(paper.querySelectorAll<HTMLElement>('article p[data-node-id]')).filter(
+      (p) => p.dataset.nodeId === previous.id,
+    );
+    const original = parts.find(
+      (p) => (Number(p.dataset.bodyOrdinal) || undefined) === previous.paragraph,
+    );
+    (original ?? parts[0] ?? c.editorElement.current)?.focus({ preventScroll: true });
+  }, [c.inlineEdit]);
   if (!c.snapshot) return null;
   return (
     <>
@@ -588,12 +611,24 @@ export function FullTextView({
         data-writing={c.locked || reviewing || undefined}
         data-editing={!!c.inlineEdit}
         aria-label={c.t('exportTitle')}
+        onPointerOver={(e) => setPointer(paperTarget(e.target))}
+        onPointerOut={(e) => setPointer(paperTarget(e.relatedTarget))}
+        onFocus={(e) => setFocus(paperTarget(e.target))}
+        onBlur={(e) => setFocus(paperTarget(e.relatedTarget))}
         onScroll={c.navigation.onScroll}
         ref={(element) => {
           (layout.viewport as React.MutableRefObject<HTMLDivElement | null>).current = element;
           c.navigation.preview.current = element;
         }}
       >
+        {target?.isConnected && !reviewing && !c.locked && !c.inlineEdit && (
+          <PaperHover
+            editor={c}
+            target={target}
+            layout={painted}
+            scale={reflow ? styleTokens.zoom.actual : layout.scale}
+          />
+        )}
         {reflow ? (
           <article
             className="mw-reflow"
@@ -652,7 +687,7 @@ export function QuoteFeedback({ editor: c, quotes }: QuoteProps) {
               const field = e.currentTarget.parentElement?.querySelector('input');
               try {
                 await navigator.clipboard.writeText(fallbackLine);
-                c.setNotice(c.t('copied'));
+                if (c.currentDocument()) c.setNotice(c.t('copiedQuote'), 'copy');
               } catch {
                 field?.focus();
                 field?.select();

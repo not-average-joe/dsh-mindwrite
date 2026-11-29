@@ -178,7 +178,7 @@ export function documentHealth(
         add(
           node,
           'modal-word',
-          `请按语境核对“${words.join('、')}”：义务用语可改“应当”，禁止用语可改“不得”；不自动替换条件词`,
+          `请按语境核对“${words.join('、')}”：义务用语可用“应当”，禁止用语可用“不得”；不自动替换条件词`,
           field,
         );
     }

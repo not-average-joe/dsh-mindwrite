@@ -24,16 +24,16 @@ When updating docx, rebuild its tagged source with its lockfile. Compare the ESM
 
 ## 隔离试装 / Test the package locally
 
-在 POSIX shell 中新建独立的 DSH Web 配置，再试装 0.8.9 安装包。In a POSIX shell, initialize a fresh Web profile and install the archive.
+在 POSIX shell 中新建独立的 DSH Web 配置，再试装 0.8.10 安装包。In a POSIX shell, initialize a fresh Web profile and install the archive.
 
 ```sh
 export DSH_HOME="$(mktemp -d)"
 npm exec -- dsh --profile web --dump-config
-npm exec -- dsh plugin --profile web add "$PWD/dsh-mindwrite-0.8.9.tgz"
+npm exec -- dsh plugin --profile web add "$PWD/dsh-mindwrite-0.8.10.tgz"
 npm exec -- dsh --profile web --dump-config
 npm exec -- dsh web --no-open
 ```
 
-启用插件并重新加载，绑定可写工作区，从右侧边栏打开「导图写作」。在占位稿中选两节，切换大纲、导图和全文，核对底栏的选区。在并排界面点一个写作动作，确认要求已追加到对话草稿。打开全屏，用同一选区改写，检查待审段落的删改标记，并试用「修改后采用」和撤销。
+启用插件并重新加载，绑定可写工作区，从右侧边栏打开「导图写作」。在占位稿中选两节，切换大纲、导图和全文，核对底栏的选区。在并排或全屏输入框中先写一个占位要求，再点「精简」，核对该要求随写作动作一起发送。查看待审段落的删改，确认正文保留原文，试用「修改后采用」和撤销。双击全文中的普通段落，修改后按 Enter 保存，再撤销一次。
 
-Enable and reload the plugin, attach a writable workspace, and open Mindwrite from the right sidebar. Select two placeholder sections and check that the selection follows you across the outline, map and full text. In the side-by-side view, choose a writing action and check the text added to the chat draft. In fullscreen, request an edit to the same selection, inspect the changes in place, edit and adopt a suggestion, then undo it.
+Enable and reload the plugin, attach a writable workspace, and open Mindwrite from the right sidebar. Select two placeholder sections and check the selection across the outline, map and full text. In side-by-side or fullscreen mode, type an instruction and click Shorten. Check that the instruction is sent together with the action. Review the proposed changes, check that the manuscript still has the original text, then edit and adopt a suggestion and undo it. Double-click a regular paragraph in full text, make a change, press Enter to save, then undo.

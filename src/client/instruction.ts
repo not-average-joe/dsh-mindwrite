@@ -47,5 +47,5 @@ export function actionTargetIds(scope: AiTargets, mode: string) {
 }
 
 export function writingInstruction(action: WritingAction, author: string) {
-  return [action.instruction, author.trim()].filter(Boolean).join('\n');
+  return [author, action.instruction].filter(Boolean).join('\n');
 }

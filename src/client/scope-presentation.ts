@@ -66,11 +66,9 @@ export function scopeNodeCaption(c: EditorController, node: MindNode, compact = 
   for (const item of own.filter((i) => i.paragraph)) {
     const access = item.readOnly
       ? c.t('scopeRead')
-      : mark === 'reference'
-        ? c.t('scopeEdit')
-        : c.navigation.editorWidth >= breakpoints.narrow
-          ? c.t('scopeSelected')
-          : '';
+      : c.navigation.editorWidth >= breakpoints.narrow
+        ? c.t('scopeSelected')
+        : '';
     labels.push({
       kind: item.readOnly ? 'read-paragraph' : 'paragraph',
       text: [access, c.t('paragraphNumber').replace('{n}', String(item.paragraph))]

@@ -11,7 +11,7 @@ import type {} from '@deepseek-ai/dsh-session-persistence';
 import type {} from '@deepseek-ai/dsh-sandbox-policy';
 import { z } from 'zod';
 import { scopeModel, authorizeScopes, fieldForMode } from './selection-scope.ts';
-import { MindError, operationSchema } from './model.ts';
+import { MindError, maxWritingInstruction, operationSchema } from './model.ts';
 import { fullText, markdown } from './format.ts';
 import { exportDocx, exportRevisionDocx, importDocxDetailed } from './office.ts';
 import { createFiles, snapshotView as view } from './host/files.ts';
@@ -183,12 +183,6 @@ export function apply(ctx: Context) {
       if (endpoint === 'reference')
         return quotes.reference(sessionId, key, q, q.nodeId, q.scheme, q.paragraph);
       return quotes.issue(sessionId, key, path, q, q.nodeId, q.scheme, q.paragraph);
-    }
-    if (endpoint === 'confirm-cards') {
-      const q = common
-        .extend({ ...versionFields, cards: z.array(z.string()).min(1).max(3000) })
-        .parse(payload);
-      return quotes.confirmCards(sessionId, key, q, q.cards);
     }
     if (endpoint === 'quote-state') {
       const q = common
@@ -404,9 +398,8 @@ export function apply(ctx: Context) {
           documentId: z.string(),
           cards: z.array(z.string()).min(1).max(3000),
           mode: z.enum(['polish', 'title', 'note', 'expand']),
-          instruction: z.string().max(5000),
+          instruction: z.string().max(maxWritingInstruction),
           expansion: expansion.optional(),
-          confirmed: z.boolean().optional(),
         })
         .parse(payload);
       return quotes.startPanel(sessionId, key, path, q);
@@ -417,7 +410,7 @@ export function apply(ctx: Context) {
           ...versionFields,
           ids: z.array(z.string()).min(1),
           mode: z.enum(['polish', 'expand', 'title', 'note']),
-          instruction: z.string().max(5000),
+          instruction: z.string().max(maxWritingInstruction),
           expansion: expansion.optional(),
         })
         .strict()
@@ -528,7 +521,6 @@ export function apply(ctx: Context) {
     'quote',
     'reference',
     'quote-state',
-    'confirm-cards',
     'review-quote',
     'review-draft',
     'suggestion',

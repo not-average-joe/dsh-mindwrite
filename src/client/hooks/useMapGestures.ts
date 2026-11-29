@@ -395,6 +395,7 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
             if (!editor.selection.includes(id)) editor.setSelection([id]);
           } else {
             if (!editor.selection.includes(id)) editor.setSelection([id]);
+            editor.dismissFeedback();
             editor.setEditing(id);
           }
         }

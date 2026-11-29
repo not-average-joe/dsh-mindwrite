@@ -48,6 +48,22 @@ const tuned = (name: string, fallback: string, share: number) =>
 
 /* Selection scope, shared by the soft and typeset palettes. */
 const scopeColors = {
+  // Feedback surfaces follow the active manuscript palette independently of the host composer.
+  'mw-feedback-glass': role('color-mix(in srgb, var(--mw-popover) 90%, transparent)'),
+  'mw-feedback-undo': role(
+    'color-mix(in srgb, var(--mw-brand) 8%, transparent)',
+    'color-mix(in srgb, var(--mw-brand) 14%, transparent)',
+  ),
+  'mw-feedback-undo-hover': role(
+    'color-mix(in srgb, var(--mw-brand) 15%, transparent)',
+    'color-mix(in srgb, var(--mw-brand) 22%, transparent)',
+  ),
+  'mw-feedback-error': role('color-mix(in srgb, var(--mw-popover) 86%, var(--status-conflict-bg))'),
+  'mw-feedback-warn': role('color-mix(in srgb, var(--mw-popover) 86%, var(--status-pending-bg))'),
+  'mw-feedback-error-border': role(
+    'color-mix(in srgb, var(--status-conflict-bar) 30%, transparent)',
+  ),
+  'mw-feedback-warn-border': role('color-mix(in srgb, var(--status-pending-bar) 30%, transparent)'),
   'mw-diff-delete': role('#A82820', '#F2A09B'),
   'mw-diff-delete-bg': role('rgba(217,60,52,.10)', 'rgba(229,100,100,.14)'),
   'mw-diff-insert': role('#1C43AE', '#AAC9FF'),
@@ -204,7 +220,18 @@ const softStyle = {
     drawer: role('none'),
   },
   type,
-  radius: { flow: 20, main: 6, small: 6, button: 8, card: 10, panel: 12, pill: 999 },
+  radius: {
+    notice: 14,
+    trayTop: 14,
+    trayBottom: 11,
+    flow: 20,
+    main: 6,
+    small: 6,
+    button: 8,
+    card: 10,
+    panel: 12,
+    pill: 999,
+  },
   controlSize: {
     writingMenu: 368,
     menuRow: 30,
@@ -360,7 +387,18 @@ const typesetStyle = {
     doc: { size: 17, line: 26, narrow: 14 },
     root: { size: 20, line: 28 },
   },
-  radius: { flow: 20, main: 6, small: 6, button: 6, card: 14, panel: 10, pill: 999 },
+  radius: {
+    notice: 12,
+    trayTop: 14,
+    trayBottom: 11,
+    flow: 20,
+    main: 6,
+    small: 6,
+    button: 6,
+    card: 14,
+    panel: 10,
+    pill: 999,
+  },
   controlSize: {
     writingMenu: 368,
     menuRow: 30,
@@ -422,6 +460,9 @@ export const styleTokens = {
   },
   icon: { size: 16, stroke: 1.5, dot: 1.25, ellipsisDot: 1.65 },
   motion: {
+    noticeUndo: 5000,
+    noticeStatus: 4000,
+    noticeExit: 160,
     move: 180,
     fade: 150,
     spin: 1000,
@@ -461,6 +502,7 @@ export const styleTokens = {
     conflictText: 160,
     diff: 180,
     errorDetails: 200,
+    noticeError: 540,
     drawerMin: 220,
     menu: 224,
     menuMax: 240,
@@ -492,7 +534,13 @@ export const styleTokens = {
   },
   resize: { min: 120, initial: 180, max: 420 },
   outline: { indentStart: 2, maxIndent: 6 },
-  relative: { targetList: '6em', editorLines: '12em', docPicker: '32rem' },
+  relative: {
+    targetList: '6em',
+    editorLines: '12em',
+    docPicker: '32rem',
+    quoteOpen: '-0.22em',
+    quoteClose: '-0.26em',
+  },
   breakpoint: { phone: 390, compact: 450, narrow: 600, panel: 680, wide: 800 },
   map: {
     minExtent: 1,
@@ -648,7 +696,7 @@ export function compileStyle(source: string): string {
     (Object.keys(editorStyles) as (keyof typeof editorStyles)[])
       .map((style) => theme(style, 'light') + theme(style, 'dark'))
       .join('') +
-    `.mw-input-dock {\n${shared.join('\n')}\n}\n` +
+    `.mw-input-dock {\n${shared.join('\n')}\n  --mw-tray-shadow: var(--dsw-elevation-panel, var(--shadow-floating));\n}\n` +
     (Object.keys(editorStyles) as (keyof typeof editorStyles)[])
       .map((style) =>
         (theme(style, 'light') + theme(style, 'dark')).replaceAll('.mw-app[', '.mw-input-dock['),

@@ -4,6 +4,7 @@ import { composing, modifierKey } from '../keyboard.ts';
 import { DocumentProfile } from './DocumentProfile.tsx';
 import { documentTypes, profileLabel } from '../../document-profile.ts';
 import { Icon, type IconName } from './Icon.tsx';
+import { ChoiceMenu } from './ChoiceMenu.tsx';
 import { ChapterDirectory } from './ChapterDirectory.tsx';
 import { ChapterSelection } from './ChapterSelection.tsx';
 import { ActionButton, type WithEditor } from './toolbar.tsx';
@@ -57,6 +58,32 @@ function MenuAction(
   );
 }
 
+function DocumentTypeMenu({ editor: c }: WithEditor) {
+  const label = (type: (typeof documentTypes)[number]) =>
+    profileLabel(type, c.snapshot!.root.title, c.language.startsWith('zh') ? 'zh' : 'en');
+  return (
+    <ChoiceMenu
+      kind="type"
+      ariaLabel={c.t('documentType') + ' · ' + label(c.profile.type)}
+      menuLabel={c.t('documentType')}
+      title={c.t('sameNumbering')}
+      value={c.profile.type}
+      options={documentTypes.map((value) => ({ value, label: label(value) }))}
+      disabled={c.locked || c.busy}
+      onOpen={() => {
+        c.setMenu(false);
+        if (c.drawer === 'profile') c.openDrawer(null);
+      }}
+      onSelect={(type) =>
+        void c.perform(async () => {
+          await c.setDocumentProfile(type, c.scheme, c.pageStyle);
+          c.setNotice(c.t('sameNumbering'));
+        })
+      }
+    />
+  );
+}
+
 export function CompactToolbar({
   editor: c,
   onFocusDock,
@@ -88,57 +115,28 @@ export function CompactToolbar({
   return (
     <header className="mw-topbar" ref={header}>
       <div className="mw-topbar-main">
-        <span className="mw-file-picker">
-          <span aria-hidden="true">{c.snapshot?.root.title ?? c.t('file')}</span>
-          <Icon name="down" />
-          <select
-            aria-label={c.t('file')}
-            title={c.snapshot?.root.title ?? c.t('file')}
-            value={c.snapshot?.path ?? ''}
-            disabled={c.locked}
-            onChange={(event) => {
-              const value = event.target.value;
-              if (value === ':new') void c.startFromEmpty('new');
-              else void c.perform(() => c.selectDocument(value));
-            }}
-          >
-            <option value="" disabled>
-              {c.t('file')}
-            </option>
-            {[...files].map(([path, title]) => (
-              <option key={path} value={path}>
-                {title}
-              </option>
-            ))}
-            <option value=":new">{c.t('new')}</option>
-          </select>
-        </span>
+        <ChoiceMenu
+          kind="file"
+          menuLabel={c.t('file')}
+          title={c.snapshot?.root.title ?? c.t('file')}
+          value={c.snapshot?.path ?? ''}
+          options={[
+            ...[...files].map(([value, label]) => ({ value, label })),
+            { value: ':new', label: c.t('new') },
+          ]}
+          disabled={c.locked}
+          onOpen={() => {
+            c.setMenu(false);
+            if (c.drawer === 'profile') c.openDrawer(null);
+          }}
+          onSelect={(path) => {
+            if (path === ':new') void c.startFromEmpty('new');
+            else void c.perform(() => c.selectDocument(path));
+          }}
+        />
         {c.snapshot && (
           <span className="mw-profile-switch">
-            <select
-              aria-label={c.t('documentType')}
-              title={c.t('sameNumbering')}
-              value={c.profile.type}
-              disabled={c.busy || c.locked}
-              onChange={(e) => {
-                const type = documentTypes.find((t) => t === e.target.value);
-                if (type)
-                  void c.perform(async () => {
-                    await c.setDocumentProfile(type, c.scheme, c.pageStyle);
-                    c.setNotice(c.t('sameNumbering'));
-                  });
-              }}
-            >
-              {documentTypes.map((t) => (
-                <option key={t} value={t}>
-                  {profileLabel(
-                    t,
-                    c.snapshot!.root.title,
-                    c.language.startsWith('zh') ? 'zh' : 'en',
-                  )}
-                </option>
-              ))}
-            </select>
+            <DocumentTypeMenu key={c.snapshot.path} editor={c} />
             <Pill
               className="mw-profile-tag"
               aria-label={c.t('documentProfile')}
@@ -147,7 +145,7 @@ export function CompactToolbar({
               disabled={c.locked}
               onClick={() => c.openDrawer(c.drawer === 'profile' ? null : 'profile')}
             >
-              <Icon name="down" />
+              <Icon name="settings" />
               <span className="mw-scheme-label">
                 {' '}
                 ·{' '}

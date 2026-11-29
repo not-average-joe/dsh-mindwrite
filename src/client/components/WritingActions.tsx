@@ -1,6 +1,7 @@
-import React, { useLayoutEffect, useSyncExternalStore } from 'react';
+import React, { useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { writingActions, type WritingAction } from '../instruction.ts';
 import { Icon, type IconName } from './Icon.tsx';
+import { NamedResult } from './NamedResult.tsx';
 import type { CopyKey } from '../../locales.ts';
 
 const icons: Record<WritingAction['hint'], IconName> = {
@@ -16,26 +17,72 @@ export interface ActionRow {
   style?: string;
   language: string;
   t: (key: CopyKey) => string;
-  fill: (action: WritingAction) => void;
+  send: (action: WritingAction) => void;
+  feedback?: string;
+  sentAction?: WritingAction;
   reason?: string;
 }
-export function WritingActions({ language, t, fill, reason }: ActionRow) {
+export function WritingActions({
+  language,
+  t,
+  send,
+  reason,
+  feedback,
+  sentAction,
+  tray = false,
+}: ActionRow & { tray?: boolean }) {
+  const [hover, setHover] = useState<WritingAction>();
+  const echo = feedback || reason || (hover ? t(hover.hint) : t('presetSend'));
+  const buttons = writingActions.map((a) => (
+    <button
+      type="button"
+      key={a.hint}
+      aria-label={language.startsWith('zh') ? a.zh : a.en}
+      disabled={!!reason}
+      data-applied={(tray && sentAction === a) || undefined}
+      title={reason || t(a.hint) + ' · ' + t('presetSend')}
+      onMouseEnter={() => setHover(a)}
+      onMouseLeave={() => setHover(undefined)}
+      onFocus={() => setHover(a)}
+      onBlur={() => setHover(undefined)}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={() => send(a)}
+    >
+      {!tray && <Icon name={icons[a.hint]} />}
+      {language.startsWith('zh') ? a.zh : a.en}
+    </button>
+  ));
+  if (tray)
+    return (
+      <div className="mw-writing-tray" lang={language} role="group" aria-label={t('nativeActions')}>
+        <span className="mw-tray-lead">
+          <Icon name="edit" />
+        </span>
+        <div className="mw-preset-row">{buttons}</div>
+        <small
+          className="mw-tray-echo"
+          title={echo}
+          data-message={!!(reason || feedback) || undefined}
+          data-feedback={!!feedback || undefined}
+        >
+          {sentAction && feedback ? (
+            <NamedResult
+              template={t('presetSent')}
+              name={language.startsWith('zh') ? sentAction.zh : sentAction.en}
+            />
+          ) : (
+            echo
+          )}
+        </small>
+        <span className="mw-sr-only" role="status">
+          {feedback || reason}
+        </span>
+      </div>
+    );
   return (
     <div className="mw-preset-row" role="group" aria-label={t('nativeActions')}>
-      {writingActions.map((a) => (
-        <button
-          type="button"
-          key={a.hint}
-          aria-label={language.startsWith('zh') ? a.zh : a.en}
-          disabled={!!reason}
-          title={reason || t(a.hint)}
-          onClick={() => fill(a)}
-        >
-          <Icon name={icons[a.hint]} />
-          {language.startsWith('zh') ? a.zh : a.en}
-        </button>
-      ))}
-      {reason && <small role="status">{reason}</small>}
+      {buttons}
+      {(feedback || reason) && <small role="status">{feedback || reason}</small>}
     </div>
   );
 }
@@ -89,8 +136,8 @@ export function ConversationActions({
   useLayoutEffect(() => bridge.mount(sessionId), [bridge, sessionId]);
   const row = useSyncExternalStore(bridge.subscribe, () => bridge.row(sessionId));
   return row ? (
-    <div className="mw-input-dock" data-mw-style="soft">
-      <WritingActions {...row} />
+    <div className="mw-input-dock" data-mw-style={row.style ?? 'soft'}>
+      <WritingActions {...row} tray />
     </div>
   ) : null;
 }

@@ -8,6 +8,7 @@ import {
   collapseToDraftEnd,
   draftQuotes,
   insertSelectionCard,
+  observeCardSpaces,
   type ProjectedCards,
 } from '../quote-draft.ts';
 import { addressKey, itemKey, uniqueItems, type SelectionItem } from '../selection.ts';
@@ -17,7 +18,7 @@ import type { EditorController } from './useEditor.ts';
 
 const selectionDelay = 120;
 
-type Command = { card?: BlockQuote; confirm?: boolean };
+type Command = { card?: BlockQuote };
 
 /** Navigation owns the selection. Receipts describe only native atoms we have actually seen. */
 export function useSelectionQuotes(
@@ -50,7 +51,10 @@ export function useSelectionQuotes(
         projected.delete(code);
   }
   const writing = useRef(false);
-  const composition = useRef<{ resumeQuote?: () => void }>();
+  const composition = useRef<{
+    resumeQuote?: () => void;
+    resumePreset?: (committed: boolean) => void;
+  }>();
   const pointers = useRef(new Set<number>());
   const dragging = useRef(false);
   const [syncing, setSyncing] = useState(false);
@@ -261,6 +265,7 @@ export function useSelectionQuotes(
           draft.state.phase !== current.state.phase
         )
           return;
+        if (actions && observeCardSpaces(actions, draft)) return;
         if (draft.state.phase === 'sending') {
           if (sending.current) return;
           finishWaiting();
@@ -328,10 +333,7 @@ export function useSelectionQuotes(
       return Promise.resolve(false);
     }
     const editor = live.current;
-    const allSelected = () => editor.navigation.currentSelection.current.items;
-    const guarded = editor.scopeModel.resolve(allSelected()).guard === 'confirm';
-    const selected = () =>
-      guarded && !command?.confirm ? allSelected().filter((i) => i.readOnly) : allSelected();
+    const selected = () => editor.navigation.currentSelection.current.items;
     const prepared = new Map<string, ResolvedQuote>();
     if (command?.card) prepared.set(itemKey(command.card), command.card);
     const originals = new Map(
@@ -345,7 +347,6 @@ export function useSelectionQuotes(
       receipts.current.filter((q) => projected.get(q.code)?.inserted).map((q) => [q.code, q]),
     );
     const checked = new Set(lookup.keys());
-    let consent: string | undefined;
     return new Promise((resolve) => {
       const job = {
         timer: undefined as ReturnType<typeof setTimeout> | undefined,
@@ -457,7 +458,7 @@ export function useSelectionQuotes(
                 missing.paragraph,
                 pin,
                 originals.get(itemKey(missing)),
-                !!command?.confirm || !!missing.renewal || !!missing.readOnly,
+                !!missing.renewal || !!missing.readOnly,
                 missing.readOnly,
                 missing,
               );
@@ -488,22 +489,6 @@ export function useSelectionQuotes(
             const desired = selected().map(
               (i) => prepared.get(itemKey(i)) ?? kept.get(itemKey(i))!,
             );
-            if (guarded && command?.confirm) {
-              const codes = desired.filter((q) => !isReferenceQuote(q)).map((q) => q.code);
-              const signature = JSON.stringify(codes);
-              if (signature !== consent) {
-                const s = editor.snapshot!;
-                await editor.call('confirm-cards', {
-                  path: s.path,
-                  token: s.token,
-                  revision: s.revision,
-                  cards: codes,
-                });
-                if (!valid() || !editor.currentDocument(s.token)) return;
-                consent = signature;
-                continue; // Re-read the live draft after the RPC.
-              }
-            }
             const existing = new Set(owned.map((q) => q.code));
             const following = new Map<string, string | undefined>();
             let before: string | undefined;
@@ -610,7 +595,8 @@ export function useSelectionQuotes(
     const release = (event: PointerEvent) => {
       if (pointers.current.delete(event.pointerId)) resume();
     };
-    const endComposition = () => {
+    const endComposition = (committed = false) => {
+      composition.current?.resumePreset?.(committed);
       composition.current?.resumeQuote?.();
       composition.current = undefined;
     };
@@ -634,7 +620,7 @@ export function useSelectionQuotes(
     };
     const finishComposition = (event: Event) => {
       if (!composition.current || !textInput(event)) return;
-      endComposition();
+      endComposition(event.type === 'compositionend');
       resume();
     };
     // A native quote briefly focuses chat. Never take focus away from a held box, pen or card.
@@ -713,7 +699,6 @@ export function useSelectionQuotes(
         ? { count: lastSent.length, disabled: phase !== 'plain', restore }
         : undefined,
     syncing,
-    confirm: () => project({ confirm: true }),
     composition,
     observeNative,
     command,

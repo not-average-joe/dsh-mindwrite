@@ -202,7 +202,8 @@ export function NodeMenu({
       c.openDrawer(null);
       c.setOutlineEditing(id);
       c.setEditing(id);
-    } else c.beginInlineEdit(node, target.element.dataset.fragment, c.view, false);
+    } else
+      c.beginInlineEdit(node, target.element.dataset.fragment, c.view, false, target.paragraph);
   };
   const destinations = [
     ['outline', 'toOutline', 'list'],

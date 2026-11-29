@@ -16,6 +16,7 @@ import {
 } from './metadata.ts';
 
 export const maxNodeDepth = 20;
+export const maxWritingInstruction = 5000;
 
 export interface MindNode {
   id: string;

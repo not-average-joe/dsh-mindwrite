@@ -33,7 +33,7 @@ body:
     id: plugin_version
     attributes:
       label: 导图写作版本 / Mindwrite version
-      placeholder: "0.8.9"
+      placeholder: "0.8.10"
     validations:
       required: true
   - type: textarea
@@ -62,4 +62,4 @@ body:
     id: context
     attributes:
       label: 与问题相关的环境 / Additional context
-      description: 可说明并排或全屏、所选章节或段落，以及具体的写作或审阅动作。显示问题请附显示比例与界面风格，导入导出问题请附 Word/WPS 版本。 / Include the view mode, selected sections or paragraphs, and the writing or review action. For display issues, include display scaling and interface style. For import or export, include the Word/WPS version.
+      description: 可说明并排或全屏、所选章节或段落，以及使用的写作按钮、编辑按键或审阅动作。显示问题请附显示比例与界面风格，导入导出问题请附 Word/WPS 版本。 / Include the view mode, selected sections or paragraphs, and the writing button, editing key or review action. For display issues, include display scaling and interface style. For import or export, include the Word/WPS version.

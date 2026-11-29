@@ -23,7 +23,7 @@ Write long-form documents in **DeepSeek Harness (DSH)**: theses and papers, rese
 1. In DSH, open **Plugins → Add Plugin** and paste this `.tgz` URL into **Package name or URL**:
 
 ```text
-https://github.com/oOMickey/dsh-mindwrite/releases/download/v0.8.9/dsh-mindwrite-0.8.9.tgz
+https://github.com/oOMickey/dsh-mindwrite/releases/download/v0.8.10/dsh-mindwrite-0.8.10.tgz
 ```
 
 2. Click **Install**, enable the plugin, and **reload** when prompted.
@@ -34,8 +34,8 @@ https://github.com/oOMickey/dsh-mindwrite/releases/download/v0.8.9/dsh-mindwrite
 <details>
 <summary>Offline install (if DSH cannot reach GitHub)</summary>
 
-1. Download [`dsh-mindwrite-0.8.9.tgz`](https://github.com/oOMickey/dsh-mindwrite/releases/tag/v0.8.9) in your browser and **do not extract it**.
-2. In **Plugins → Add Plugin**, paste the **full absolute path** to the `.tgz` file (for example `D:\Downloads\dsh-mindwrite-0.8.9.tgz`) and remove any surrounding quotation marks.
+1. Download [`dsh-mindwrite-0.8.10.tgz`](https://github.com/oOMickey/dsh-mindwrite/releases/tag/v0.8.10) in your browser and **do not extract it**.
+2. In **Plugins → Add Plugin**, paste the **full absolute path** to the `.tgz` file (for example `D:\Downloads\dsh-mindwrite-0.8.10.tgz`) and remove any surrounding quotation marks.
 3. Click **Install**, enable the plugin, and reload.
 
 </details>
@@ -43,11 +43,11 @@ https://github.com/oOMickey/dsh-mindwrite/releases/download/v0.8.9/dsh-mindwrite
 ## Key Features
 
 - **Start & structure**: Empty drafts offer four starting options: let AI draft an outline, write Chapter 1 yourself, paste an outline, or import Word / Markdown (recognizing numbered headings and title document-type keywords with an import report; switch document types directly from the top bar). Mind-map cards show chapter summaries, double-click to edit, snap to the nearest slot when dragged, and support `Ctrl+V` pasting with undo. Expand or collapse the map and outline to a chosen level (collapsed branches show pending and selected counts; full text always displays the complete document), right-click multi-selected nodes for batch actions, and delete directly with undo.
-- **Unified selection & AI workflow**: At any width, left-drag empty space in the mind map to **marquee-select** cards, and hold `Space` + drag or right-drag to pan (touch and pen drag to pan; use **Select by chapter** to multi-select). Across map, outline, and full text, clicking replaces the selection (including a single paragraph in full text), `Ctrl` (`⌘` on macOS) toggles, and `Shift` selects a range; clicking empty space, dragging an empty box, or panning keeps the selection, and only `Esc` or **Clear** resets it. Side by side, six writing actions (shown for all document types) sit above the DSH input box to append a prompt for you to send, alongside read-only Q&A. In fullscreen, a unified bottom AI panel handles scoping, prompting, generation (with timer and **Cancel**), review, and summary. Whole-document actions always require confirmation.
-- **Inline review in full text**: Edits appear directly in place in full text, with verification prompts when citations, numbers, or units change and **Final preview** for clean reading. Dedicated AI writing guidance supports papers and research reports. Accept, edit inline and accept, or discard item by item—or accept/discard by chapter—with undo after adoption, or continue revising a pending suggestion. Exports contain only accepted text.
+- **Unified selection & AI workflow**: At any width, left-drag empty space in the mind map to **marquee-select** cards, and hold `Space` + drag or right-drag to pan (touch and pen drag to pan; use **Select by chapter** to multi-select). Across map, outline, and full text, clicking replaces the selection (including a single paragraph in full text), `Ctrl` (`⌘` on macOS) toggles, and `Shift` selects a range; clicking empty space, dragging an empty box, or panning keeps the selection, and only `Esc` or **Clear** resets it. Whatever you select—section, chapter, or whole document—is processed directly. Side by side, six writing actions (shown for all document types) sit above the DSH input box and send immediately on click along with any instructions you typed, alongside read-only Q&A. In fullscreen, a unified bottom AI panel handles scoping, prompting (presets start immediately on click), generation (with timer and **Cancel**), review, and summary.
+- **Inline review in full text**: Edits appear directly in place in full text, with verification prompts when citations, numbers, or units change and **Final preview** for clean reading. Dedicated AI writing guidance supports papers and research reports. Accept, edit inline and accept, or discard item by item—or accept/discard by chapter—with undo after adoption, or continue revising a pending suggestion. Double-click any heading or paragraph in full text to edit it in place and press Enter to save. Exports contain only accepted text.
 - **Six document types, checks & export**: Supports thesis outlines, reports, plans, speeches/articles, notices, and policies across four numbering schemes. Preview numbering and layout before switching, check empty sections, numbering, and references, and export Word (`.docx`), a three-column comparison table, or Markdown.
 
-See the [v0.8.9 release notes](https://github.com/oOMickey/dsh-mindwrite/releases/tag/v0.8.9) and [CHANGELOG.md](https://github.com/oOMickey/dsh-mindwrite/blob/main/CHANGELOG.md) for full details.
+See the [v0.8.10 release notes](https://github.com/oOMickey/dsh-mindwrite/releases/tag/v0.8.10) and [CHANGELOG.md](https://github.com/oOMickey/dsh-mindwrite/blob/main/CHANGELOG.md) for full details.
 
 Two interface styles—Typography First and Soft Cards—with light and dark themes:
 
@@ -65,7 +65,6 @@ For the complete step-by-step workflow, numbering reference, and backup recovery
 - **Concurrent saves**: On DSH `0.2.2-rc.3`, a brief window remains between the final version check and file replacement. An external editor saving the same file during that window can be overwritten, and even a successful read-back may not warn. Avoid saving the same document from two editors simultaneously.
 - **Word import & pagination**: Import treats the source as accepting all tracked changes. Simple tables convert to `Column: value` lines; raw XML for complex tables is stored in writing notes. Images, footnotes, comments, and complex table layouts are not restored—keep your original Word file. Exported pagination depends on local fonts; Windows font rendering and line breaks are still being verified on physical devices.
 - **Windows display & interaction**: Display scaling, Chinese IME candidate windows, and small icons such as the More button on Windows are still being verified on physical devices.
-- **Bottom panel at medium widths**: When the plugin area is about 800 px wide, the bottom AI panel partly covers the map's level and layout controls (bottom left) and zoom controls (bottom right). Widening the window avoids it.
 - **Local backups**: Uncommitted drafts recover on reopen, and verified backups are written to `.mindwrite/backups/` before the first overwrite or adoption. When moving a draft, keep its filename and copy `.mindwrite/` alongside it. Recovery details are in [CHANGELOG.md](https://github.com/oOMickey/dsh-mindwrite/blob/main/CHANGELOG.md).
 
 ## Build from Source

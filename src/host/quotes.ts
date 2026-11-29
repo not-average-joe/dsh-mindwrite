@@ -276,13 +276,7 @@ export function registerQuotes(
       reviewRows.set(id, rows);
     },
   };
-  // Native send has no confirmation field. Bind the author's click to these exact
-  // writable receipts and this revision. A restart requires a new confirmation.
-  const nativeConsent = new Map<string, string>();
-  const consentKey = (key: string, token: string, codes: string[]) =>
-    JSON.stringify([key, token, [...codes].sort()]);
   const forget = (sessionId: string) => {
-    nativeConsent.delete(sessionId);
     reviewRows.delete(sessionId);
   };
   ctx.on('session/disposed', (s) => forget(s.id));
@@ -864,7 +858,6 @@ export function registerQuotes(
     context: References | undefined,
     instruction: string,
     panelMode?: Scope['mode'],
-    confirmed = false,
   ) {
     const first = rows[0];
     if (
@@ -911,19 +904,6 @@ export function registerQuotes(
         }));
       return saved;
     });
-    const size = model.resolve(
-      grants.flatMap<import('../selection-scope.ts').ScopeItem>((g) =>
-        g.scopeKind === 'paragraph'
-          ? g.members.map((m) => ({
-              nodeId: m.nodeId,
-              paragraph: m.paragraph,
-              scopeKind: 'paragraph' as const,
-            }))
-          : [{ nodeId: g.nodeId, scopeKind: g.scopeKind }],
-      ),
-    );
-    if (size.guard === 'confirm' && !confirmed)
-      throw new MindError('CONFIRM_SCOPE', '范围较大，请先在底栏选一章或确认处理此范围。');
     const all = [...grants, ...(context?.scopes ?? [])];
     if (panelMode && mode !== 'polish') {
       checkScopeConflicts(all);
@@ -992,21 +972,10 @@ export function registerQuotes(
     if (rows.some((r) => r.claim)) throw new Error('此引用已经发送。');
     if (rows.some((r) => r.key !== key || r.documentId !== s.document.id || r.mode !== first.mode))
       throw new Error('当前文稿或引用版本已经改变。');
-    const confirmed = nativeConsent.get(agent.id) === consentKey(key, s.token, codes);
-    const task = await grantTask(
-      agent.id,
-      key,
-      s,
-      rows,
-      context,
-      instruction,
-      undefined,
-      confirmed,
-    );
+    const task = await grantTask(agent.id, key, s, rows, context, instruction);
     const { scope } = await lock.acquire(agent, key, path, task, turn, signal);
     try {
       signal.throwIfAborted();
-      nativeConsent.delete(agent.id);
       scope.quoteMessage = message.id;
       const accepted = new Set(codes);
       for (const queue of queues) {
@@ -1136,7 +1105,6 @@ export function registerQuotes(
       mode: Scope['mode'];
       instruction: string;
       expansion?: Expansion;
-      confirmed?: boolean;
     },
   ) {
     return serialize(sessionId, async () => {
@@ -1172,7 +1140,6 @@ export function registerQuotes(
         context,
         request.instruction,
         request.mode,
-        request.confirmed,
       );
       return lock.start(sessionId, key, path, {
         ...task,
@@ -1183,21 +1150,6 @@ export function registerQuotes(
   return {
     issue,
     startPanel,
-    confirmCards: (sessionId: string, key: string, version: Version, codes: string[]) =>
-      serialize(sessionId, async () => {
-        const s = await files.store.read(key);
-        if (
-          s.token !== version.token ||
-          s.revision !== version.revision ||
-          (await files.keyOf(sessionId)).key !== key
-        )
-          throw scopeChanged();
-        const cards = await resolve(sessionId, key, codes);
-        if (cards.length !== codes.length || cards.some((q) => q.stale || isReferenceQuote(q)))
-          throw scopeChanged();
-        nativeConsent.set(sessionId, consentKey(key, s.token, codes));
-        return true;
-      }),
     issueReview,
     forget,
     resolve,

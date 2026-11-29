@@ -1,7 +1,7 @@
 import { OnboardingHint } from './OnboardingHint.tsx';
 import { GenerationProgress } from './GenerationProgress.tsx';
 import React, { useRef } from 'react';
-import { isBranch, referenceCharacterLimit, type ScopeItem } from '../../selection-scope.ts';
+import { isBranch, referenceCharacterLimit } from '../../selection-scope.ts';
 import { itemKey } from '../selection.ts';
 import { scopeLocation, scopeSections, scopeWords } from '../scope-presentation.ts';
 import { breakpoints } from '../../style-tokens.ts';
@@ -21,23 +21,15 @@ export function ScopeSummary({ editor: c }: WithEditor) {
         const size = ref ? c.targets.readOnly : c.targets.writable;
         const whole = items.some((i) => i.scopeKind === 'document');
         const showSections = whole || (cards.length === 1 && isBranch(items[0]));
-        const label = c.t(
-          ref
-            ? compact
-              ? 'scopeReferenceShort'
-              : 'scopeReference'
-            : compact
-              ? 'scopeEdit'
-              : 'scopeWritable',
-        );
-        const access = whole ? c.t(ref ? 'scopeWholeReference' : 'scopeWholeEditable') : label;
+        const access = whole
+          ? c.t(ref ? 'scopeWholeReference' : 'scopeWholeDocument')
+          : ref
+            ? c.t('scopeRead')
+            : '';
         const places = c.t('scopePlaces').replace('{n}', String(n));
-        const count = showSections ? scopeSections(c, size.sections) : compact ? n : places;
-        const description = [
-          whole ? access : c.t(ref ? 'scopeReference' : 'scopeWritable'),
-          showSections ? scopeSections(c, size.sections) : places,
-          scopeWords(c, size.words),
-        ].join(' · ');
+        const count = showSections ? scopeSections(c, size.sections) : places;
+        const label = [access, count].filter(Boolean).join(' · ');
+        const description = label + ' · ' + scopeWords(c, size.words);
         return (
           <span
             key={String(ref)}
@@ -45,11 +37,7 @@ export function ScopeSummary({ editor: c }: WithEditor) {
             title={description}
             aria-label={description}
           >
-            <b>
-              {access}
-              {showSections ? ' · ' : ' '}
-              {count}
-            </b>
+            <b>{label}</b>
             {' · '}
             {scopeWords(c, size.words, compact)}
           </span>
@@ -72,34 +60,6 @@ export function ReferenceLimit({ editor: c }: WithEditor) {
         .replace('{n}', referenceCharacterLimit.toLocaleString(c.language))}
     </small>
   ) : null;
-}
-
-function canSwitch(c: WithEditor['editor'], i: ScopeItem) {
-  return (
-    !i.reviewBatch &&
-    !i.paragraph &&
-    (!i.field || i.field === 'body') &&
-    i.nodeId !== c.snapshot?.root.id &&
-    c.scopeModel.sectionCount(i.nodeId) > 1
-  );
-}
-
-function ScopeSwitch({ editor: c, item }: WithEditor & { item: ScopeItem }) {
-  const chapter = isBranch(item);
-  const label = c.t(chapter ? 'scopeThisBody' : 'scopeWholeChapter');
-  return (
-    <button
-      type="button"
-      className="mw-scope-switch"
-      data-access={item.readOnly ? 'reference' : 'edit'}
-      disabled={c.locked || c.busy}
-      title={scopeLocation(c, item, true) + ' · ' + label}
-      aria-label={label + ' · ' + scopeLocation(c, item, true)}
-      onClick={() => c.setSectionScope(item, !chapter)}
-    >
-      {chapter && c.navigation.editorWidth < breakpoints.narrow ? c.t('scopeThisShort') : label}
-    </button>
-  );
 }
 
 export function ScopeDetails({ editor: c }: WithEditor) {
@@ -135,21 +95,19 @@ export function ScopeDetails({ editor: c }: WithEditor) {
                 : 'scopePendingEdit'
               : item.readOnly
                 ? 'scopeReference'
-                : 'scopeWritable';
+                : undefined;
             return (
               <div className="mw-scope-detail" key={itemKey(item)}>
                 <div>
-                  <b data-access={item.readOnly ? 'reference' : 'edit'}>{c.t(access)}</b>{' '}
+                  {access && (
+                    <b data-access={item.readOnly ? 'reference' : 'edit'}>{c.t(access)}</b>
+                  )}
                   <span>{scopeLocation(c, item, true)}</span>
                 </div>
                 {!item.reviewBatch && (
                   <small>
                     {[
-                      isBranch(item)
-                        ? scopeSections(c, size.sections)
-                        : canSwitch(c, item)
-                          ? c.t('scopeThisBody')
-                          : '',
+                      isBranch(item) && scopeSections(c, size.sections),
                       size.folded ? c.t('scopeFolded').replace('{n}', String(size.folded)) : '',
                       scopeWords(c, size.words),
                     ]
@@ -157,7 +115,6 @@ export function ScopeDetails({ editor: c }: WithEditor) {
                       .join(' · ')}
                   </small>
                 )}
-                {canSwitch(c, item) && <ScopeSwitch editor={c} item={item} />}
               </div>
             );
           })}
@@ -176,18 +133,11 @@ export function SelectionBar({
 }: WithEditor & { quoteCount?: number; covered?: boolean }) {
   const count = c.targets.cards.length;
   const compact = c.navigation.editorWidth < breakpoints.narrow;
-  const single = count === 1 && c.targets.cards[0];
   return (
     <>
       {count > 0 && (
         <>
           <ScopeSummary editor={c} />
-          {!c.locked && c.targets.guard !== 'normal' && (
-            <span className="mw-scope-warning" title={c.t('scopeLargeHint')}>
-              {c.t(compact ? 'scopeLargeShort' : 'scopeLarge')}
-            </span>
-          )}
-          {!c.locked && single && canSwitch(c, single) && <ScopeSwitch editor={c} item={single} />}
           <ScopeDetails editor={c} />
         </>
       )}

@@ -75,7 +75,7 @@ export function useNodeDrag(c: EditorController, surface: RefObject<HTMLElement>
       const prepare = () => {
         const current = live.current;
         if (current.locked || current.busy) {
-          current.setNotice(current.t(current.locked ? 'dragLocked' : 'saving'));
+          current.setNotice(current.t(current.locked ? 'dragLocked' : 'saving'), 'lock');
           finish();
           return false;
         }

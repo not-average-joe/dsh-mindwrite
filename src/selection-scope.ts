@@ -19,10 +19,6 @@ export interface ScopeItem {
   renewal?: { previousCode: string; pin?: RevisionPin };
 }
 
-export const scopeThresholds = {
-  warn: { words: 3000, sections: 9 },
-  confirm: { words: 10000, sections: 30 },
-} as const;
 export const referenceCharacterLimit = 24000;
 
 interface Stats {
@@ -30,16 +26,6 @@ interface Stats {
   words: number;
   folded: number;
 }
-export function scopeGuard(size: Pick<Stats, 'words' | 'sections'>, document: boolean) {
-  const reaches = (limit: (typeof scopeThresholds)[keyof typeof scopeThresholds]) =>
-    size.words >= limit.words || size.sections >= limit.sections;
-  return document || reaches(scopeThresholds.confirm)
-    ? 'confirm'
-    : reaches(scopeThresholds.warn)
-      ? 'warn'
-      : 'normal';
-}
-
 export const scopeTerms = (item: ScopeItem) =>
   JSON.stringify([!!item.readOnly, item.field ?? 'body', item.version]);
 export const scopeKindOf = (i: ScopeItem) =>
@@ -47,7 +33,7 @@ export const scopeKindOf = (i: ScopeItem) =>
 export const isBranch = (i: Pick<ScopeItem, 'scopeKind'>) =>
   i.scopeKind === 'branch' || i.scopeKind === 'document';
 export const scopeChanged = () => new MindError('CONFLICT', '选区或原文已改变，请重新选择。');
-export const scopeConflict = '可改范围包含只读项，请先收窄可改范围，再发送。';
+export const scopeConflict = '修改范围包含只读项，请先调整选区再发送。';
 export const fieldForMode = (mode: Scope['mode']): ScopeField =>
   mode === 'expand' ? 'children' : mode === 'polish' ? 'body' : mode;
 const countWords = (text: string) => Array.from(text.replace(/\s/gu, '')).length;
@@ -350,10 +336,6 @@ export function scopeModel(root?: MindNode, version?: string) {
         ? []
         : rows.filter((n) => anchors.has(n.id)).map((n) => n.id),
       bodyIds: rows.filter((n) => editable.has(n.id)).map((n) => n.id),
-      guard: scopeGuard(
-        writable,
-        cards.some((i) => !i.readOnly && i.scopeKind === 'document'),
-      ),
     };
   }
   function verify(saved: FrozenScope) {

@@ -187,10 +187,11 @@ function OutlineRow({ editor: c, node, depth }: WithEditor & { node: MindNode; d
           } as React.CSSProperties
         }
       >
-        {(node.children.length > 0 || (!compact && paragraphs.length > 0)) && (
+        {node.children.length > 0 ? (
           <FoldButton editor={c} node={node} hasBody={!!paragraphs.length} />
+        ) : (
+          bodyToggle || <span className="mw-fold-space" aria-hidden="true" />
         )}
-        {!node.children.length && bodyToggle}
         <NodeTitle editor={c} node={node} />
         {!showParagraphs && !!body.trim() && (
           <span className="mw-outline-summary" title={body}>

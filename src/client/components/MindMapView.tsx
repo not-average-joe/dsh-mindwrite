@@ -13,6 +13,7 @@ import {
 import { useMapGestures } from '../hooks/useMapGestures.ts';
 import { MapEditCard } from './InlineEditor.tsx';
 import { styleTokens, breakpoints, mapTokens } from '../../style-tokens.ts';
+import { ChoiceMenu } from './ChoiceMenu.tsx';
 import { FoldLevels } from './FoldLevels.tsx';
 import { Icon } from './Icon.tsx';
 import type { MapCardContent } from '../map-card.ts';
@@ -507,8 +508,17 @@ export function MindMapView({
       <MapControls editor={c} />
       <div className="mw-map-tools">
         <FoldLevels editor={c} />
-        <LayoutSelect editor={c} />
-        <Icon name="down" />
+        <ChoiceMenu
+          kind="layout"
+          menuLabel={c.t('arrangement')}
+          title={c.t('arrangement')}
+          value={c.navigation.arrangement}
+          options={arrangements.map((value) => ({
+            value,
+            label: c.t(value === 'down' ? 'downLayout' : value),
+          }))}
+          onSelect={c.navigation.setArrangement}
+        />
       </div>
       <div
         className="mw-map"

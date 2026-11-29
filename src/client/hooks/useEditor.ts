@@ -112,6 +112,11 @@ type PasteFeedback = { at: PastePlace; token: string } & (
   | { stage: 'section'; text: string }
   | { stage: 'keyboard'; view: EditorView }
 );
+type Feedback =
+  | { type: 'moved'; title: string; token: string }
+  | ({ type: 'deleted'; token: string } & Pick<DeletionReceipt, 'nodeCount' | 'pendingCount'>)
+  | { type: 'status'; message: string; icon?: 'lock' | 'warning' | 'copy' | 'import' }
+  | { type: 'paste' | 'review' };
 type PasteResult =
   | { snapshot: Snapshot; receipt?: PasteReceipt }
   | {
@@ -164,7 +169,9 @@ export function useEditor({
     mode: '',
   });
   const { ids: activeIds, paragraphs: activeParagraphs } = activeScope;
-  const [queueNotice, setQueueNotice] = useState<string | null>(null);
+  const [queueNotice, setQueueNotice] = useState<{ message: string; warning: boolean } | null>(
+    null,
+  );
   const [integrityAlert, setIntegrityAlert] = useState<State['alert']>(null);
   const [drawer, setDrawer] = useState<
     | 'edit'
@@ -185,9 +192,6 @@ export function useEditor({
     | null
   >(null);
   const [menu, setMenu] = useState(false);
-  const [deletion, setDeletion] = useState<
-    Pick<DeletionReceipt, 'nodeCount' | 'pendingCount'> & { token: string }
-  >();
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [outlineEditing, setOutlineEditing] = useState<string>();
@@ -209,8 +213,17 @@ export function useEditor({
   const stopDeselect = () => clearTimeout(deselectTimer.current);
   useEffect(() => stopDeselect, []);
   const [diagnostics, setDiagnosticsState] = useState<'import' | 'references' | null>(null);
-  const [error, setError] = useState('');
+  const [error, writeError] = useState('');
   const [errorDetails, setErrorDetails] = useState('');
+  // Failed switches still belong to the visible manuscript. Ignore late failures
+  // only once another manuscript has actually opened, including an A → B → A trip.
+  const openedDocument = useRef(0);
+  const errorOwner = openedDocument.current;
+  function setError(message: string, details = '') {
+    if (errorOwner !== openedDocument.current) return;
+    writeError(message);
+    setErrorDetails(details);
+  }
   const [exportFilename, setExportFilename] = useState('');
   const [suggestions, setSuggestions] = useState<ReviewedBatch[]>([]);
   const [reviewSummary, setReviewSummary] = useState<{
@@ -276,7 +289,30 @@ export function useEditor({
   const [conflicts, setConflicts] = useState<FieldConflict[]>([]);
   const conflictSnapshot = useRef<Snapshot>();
   const composingNodes = useRef(new Set<string>());
-  const [notice, setNotice] = useState('');
+  const [feedback, setFeedback] = useState<Feedback & { id: number }>();
+  const feedbackId = useRef(0);
+  function showFeedback(item: Feedback) {
+    setFeedback({ ...item, id: ++feedbackId.current });
+  }
+  function dismissFeedback() {
+    setFeedback(undefined);
+  }
+  function setNotice(
+    message: string | ((previous: string) => string),
+    icon?: Extract<Feedback, { type: 'status' }>['icon'],
+  ) {
+    if (typeof message === 'string' && message) {
+      showFeedback({ type: 'status', message, icon });
+      return;
+    }
+    // Quote cleanup only owns its own status. Leave newer operation receipts intact.
+    setFeedback((old) => {
+      if (old?.type !== 'status') return old;
+      const next = typeof message === 'function' ? message(old.message) : message;
+      if (next === old.message) return old;
+      return next ? { ...old, message: next } : undefined;
+    });
+  }
   const [busy, setBusy] = useState(false);
   const [instructionDraft, setInstructionDraft] = useState({ key: '', text: '' });
   const [creating, setCreating] = useState(false);
@@ -315,6 +351,7 @@ export function useEditor({
     path: string;
     documentId: string;
     fragment?: string;
+    paragraph?: number;
     draftTitle?: string;
     draftBody?: string;
     view: EditorView;
@@ -324,8 +361,14 @@ export function useEditor({
     fragment?: string,
     destination = view,
     selectNode: boolean | SelectionItem = true,
+    paragraph = typeof selectNode === 'object' ? selectNode.paragraph : undefined,
   ) {
-    if (!snapshot || locked || recovery) return;
+    if (locked) {
+      setNotice(t('previewLocked'), 'lock');
+      return;
+    }
+    if (!snapshot || recovery) return;
+    dismissFeedback();
     setPasteFeedback(undefined);
     setEditing(undefined);
     stopDeselect();
@@ -342,6 +385,7 @@ export function useEditor({
       id: node.id,
       path: snapshot.path,
       fragment,
+      paragraph,
       documentId: snapshot.id,
       title: value(node, 'title'),
       body: value(node, 'body'),
@@ -375,7 +419,7 @@ export function useEditor({
     if (!id) return;
     try {
       repository().save(id, draft.current, draft.current?.path ?? snapRef.current?.path);
-      setLocalError('');
+      setLocalError((old) => (old === t('draftStorageError') ? '' : old));
     } catch {
       setLocalError(t('draftStorageError'));
     }
@@ -385,7 +429,10 @@ export function useEditor({
     preferencesRef.current = next;
     setPreferences(next);
     try {
-      if (snapRef.current) writePreferences(localStorage, documentKey(snapRef.current), next);
+      if (snapRef.current) {
+        writePreferences(localStorage, documentKey(snapRef.current), next);
+        setLocalError((old) => (old === t('preferencesError') ? '' : old));
+      }
     } catch {
       setLocalError(t('preferencesError'));
     }
@@ -412,7 +459,6 @@ export function useEditor({
   const treeFocus = useRef<{ documentId: string; id: string }>();
   const focusRequest = useRef(0);
   const inputFile = useRef<HTMLInputElement>(null);
-  const [moved, setMoved] = useState<{ title: string; token: string }>();
   const rows = useMemo(() => (snapshot ? flatten(snapshot.root) : []), [snapshot?.root]);
   const displayRoot = useMemo(
     () =>
@@ -485,11 +531,18 @@ export function useEditor({
     sessionId,
   );
   const { visible, layout } = navigation;
-  const { view, setView, zoom, board, center } = navigation;
+  const { view, zoom, board, center } = navigation;
+  function setView(next: EditorView) {
+    if (view !== next) dismissFeedback();
+    navigation.setView(next);
+  }
   function chooseItems(items: SelectionItem[], source: SelectionSource = 'action') {
     focusRequest.current++;
     stopDeselect();
-    if (source === 'action' && items.length) setReviewSummary(undefined);
+    if (source === 'action' && items.length) {
+      dismissFeedback();
+      setReviewSummary(undefined);
+    }
     const previous = navigation.currentSelection.current.items;
     const chosen = items.map((i) =>
       i.scopeKind || i.reviewBatch || source === 'history' || previous.includes(i)
@@ -516,7 +569,7 @@ export function useEditor({
     if (newHeading && newHeading.owner === fileKey && displayRoot === snapshot?.root) {
       adding.current = undefined;
       setNewHeading(undefined);
-      setNotice(t('conflictChangedAgain'));
+      setNotice(t('conflictChangedAgain'), 'warning');
     }
   }, [fileKey, displayRoot, snapshot?.root, newHeading]);
   const orderedItems = useMemo(() => {
@@ -548,29 +601,6 @@ export function useEditor({
     (targets.conflict || !targets.bodyIds.length || navigation.items.some((i) => i.reviewBatch));
   function pickScope(id: string, paragraph?: number) {
     return scopeModel.pick(id, paragraph);
-  }
-  function setSectionScope(item: SelectionItem, whole: boolean) {
-    const items = navigation.currentSelection.current.items;
-    const key = itemKey(item);
-    chooseItems(
-      items.map((i) =>
-        itemKey(i) === key
-          ? {
-              ...(whole
-                ? pickScope(i.nodeId)
-                : { nodeId: i.nodeId, scopeKind: 'node' as const, version: snapshot?.token }),
-              readOnly: i.readOnly,
-              field: i.field,
-            }
-          : i,
-      ),
-    );
-  }
-  function selectSectionBody(id: string) {
-    const item = navigation.currentSelection.current.items.find(
-      (i) => i.nodeId === id && isBranch(i),
-    );
-    if (item) setSectionScope(item, false);
   }
   const autoTitleIds = useMemo(
     () => (diagnostics === 'import' ? selectedAutoTitles(rows, targets.ids) : []),
@@ -646,6 +676,9 @@ export function useEditor({
     if (aiReviewCount) onboarding.offer('review');
   }, [fileKey, aiReviewCount, onboarding.offer]);
   useEffect(() => setReviewSummary(undefined), [fileKey]);
+  useEffect(() => {
+    if (!locked && !aiReviewCount && reviewSummary) showFeedback({ type: 'review' });
+  }, [reviewSummary, aiReviewCount, locked]);
   function enterReview(key = review.current?.key) {
     if (!key) return;
     review.select(key);
@@ -735,11 +768,18 @@ export function useEditor({
       inlineEdit &&
       (!kind || kind === 'inline') &&
       (!nodeId || nodeId === inlineEdit.id) &&
-      el.closest?.('.mw-inline-editor')
+      el.closest?.('.mw-inline-editor, .mw-paper-edit')
     ) {
       resolvedKind = 'inline';
       resolvedId = inlineEdit.id;
-      field = el.tagName === 'TEXTAREA' ? 'body' : 'title';
+      field =
+        inlineEdit.view === 'preview'
+          ? inlineEdit.paragraph
+            ? 'body'
+            : 'title'
+          : el.tagName === 'TEXTAREA'
+            ? 'body'
+            : 'title';
     } else {
       return false;
     }
@@ -784,7 +824,11 @@ export function useEditor({
     let el: HTMLInputElement | HTMLTextAreaElement | null = null;
     if (target.kind === 'inline') {
       el = root.querySelector<HTMLInputElement | HTMLTextAreaElement>(
-        target.field === 'body' ? '.mw-inline-editor textarea' : '.mw-inline-editor input',
+        inlineEdit?.view === 'preview'
+          ? '.mw-paper-edit textarea'
+          : target.field === 'body'
+            ? '.mw-inline-editor textarea'
+            : '.mw-inline-editor input',
       );
     } else {
       const inputs = root.querySelectorAll<HTMLInputElement>('.mw-title-input');
@@ -852,7 +896,7 @@ export function useEditor({
       return;
     }
     if (target.closest('.mw-topbar, .mw-settings')) return;
-    if (target.closest('.mw-title-input, .mw-inline-editor')) {
+    if (target.closest('.mw-title-input, .mw-inline-editor, .mw-paper-edit')) {
       suspendedEdit.current = null;
       pendingCaretRestore.current = null;
       return;
@@ -949,13 +993,15 @@ export function useEditor({
     };
   }, [drawer, snapshot?.token]);
   function acceptSuggestions(
-    result: Pick<State, 'suggestions' | 'suggestionToken' | 'queueNotice'>,
+    result: Pick<State, 'suggestions' | 'suggestionToken' | 'queueNotice' | 'queueWarning'>,
   ) {
     if (!result.suggestions) return;
     priorBatches.current = new Set(result.suggestions.map((b) => b.id));
     knownSuggestions.current = result.suggestionToken;
     setSuggestions(result.suggestions);
-    setQueueNotice(result.queueNotice ?? null);
+    setQueueNotice(
+      result.queueNotice ? { message: result.queueNotice, warning: !!result.queueWarning } : null,
+    );
   }
   function accept(s: Snapshot, recovered = false, fromDisk = false) {
     const old = snapRef.current;
@@ -967,12 +1013,15 @@ export function useEditor({
       s = { ...s, detection: old.detection, importSummary: old.importSummary };
     if (old?.token !== s.token || !same) {
       stateEpoch.current++;
-      setDeletion(undefined);
-      setMoved(undefined);
+      setFeedback((old) => (same && old?.type === 'status' ? old : undefined));
     }
     if (!same || old?.token !== s.token)
       setPasteFeedback((old) => (same && old?.stage === 'section' ? old : undefined));
     if (!same) {
+      openedDocument.current++;
+      writeError('');
+      setErrorDetails('');
+      setIntegrityAlert(null);
       documentEpoch.current++;
       priorBatches.current = new Set();
       wasLocked.current = false;
@@ -1034,11 +1083,6 @@ export function useEditor({
     pathRef.current = s.path;
   }
   useEffect(() => {
-    if (!notice || notice === t('help')) return;
-    const timer = setTimeout(() => setNotice(''), 4000);
-    return () => clearTimeout(timer);
-  }, [notice]);
-  useEffect(() => {
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
@@ -1062,7 +1106,7 @@ export function useEditor({
             documentKey(result.snapshot) === documentKey(snapRef.current) &&
             result.snapshot.revision < snapRef.current!.revision
           )
-            setNotice(t('restoredVersion'));
+            setNotice(t('restoredVersion'), 'warning');
           if (result.suggestions || result.locked || wasLocked.current) navigation.keepReading();
           if (result.snapshot) accept(result.snapshot, result.alert?.kind === 'restored', true);
           setFiles((old) =>
@@ -1169,8 +1213,6 @@ export function useEditor({
     };
   }, []);
   async function perform(work: () => Promise<void>) {
-    setError('');
-    setErrorDetails('');
     setBusy(true);
     busyActions.current++;
     try {
@@ -1181,8 +1223,8 @@ export function useEditor({
         failure.code ||
         (/[\u4e00-\u9fff]/.test(failure.message ?? '') &&
           !/(?:[A-Z]:\\|\/[^\s/]+\/|E[A-Z]{3,}|Error:)/.test(failure.message ?? ''));
-      setError(safe ? (failure.message ?? t('retryHint')) : t('retryHint'));
-      setErrorDetails(
+      setError(
+        safe ? (failure.message ?? t('retryHint')) : t('retryHint'),
         failure.details && Object.keys(failure.details).length
           ? JSON.stringify(failure.details, null, 2)
           : safe
@@ -1255,6 +1297,7 @@ export function useEditor({
         draft.current = acknowledgeDraft(draft.current, sent, result);
         try {
           repository().acknowledge(sent, result);
+          setLocalError((old) => (old === t('draftStorageError') ? '' : old));
         } catch {
           setLocalError(t('draftStorageError'));
         }
@@ -1508,7 +1551,7 @@ export function useEditor({
     if (!snapshot || !ids.length || ids.includes(snapshot.root.id) || locked || recoveryRef.current)
       return;
     stopDeselect();
-    setDeletion(undefined);
+    dismissFeedback();
     const seenReviews =
       snapshot.token === reviewSnapshot.current ? knownSuggestions.current : undefined;
     const seenDrafts = knownDrafts.current;
@@ -1542,7 +1585,7 @@ export function useEditor({
         keepHistorySelection(after, before);
         locateSelection(receipt.parentId);
       }
-      setDeletion({ ...receipt, token: after.token });
+      showFeedback({ type: 'deleted', ...receipt, token: after.token });
     });
   }
   function keepHistorySelection(
@@ -1575,7 +1618,8 @@ export function useEditor({
       const step = redo ? s.redoDeletion : result.redoDeletion;
       if (step) knownSuggestions.current = undefined;
       accept(result);
-      if (result.redoneDeletion) setDeletion({ ...result.redoneDeletion, token: result.token });
+      if (result.redoneDeletion)
+        showFeedback({ type: 'deleted', ...result.redoneDeletion, token: result.token });
       if (step) {
         const saved = navigation.selectionBeforeDeletion(step.group);
         if (saved) {
@@ -1602,9 +1646,7 @@ export function useEditor({
       action,
       task,
       depth,
-      confirmed,
     }: {
-      confirmed?: boolean;
       nodeScope?: AiTargets;
       action?: WritingAction;
       task?: string;
@@ -1615,13 +1657,11 @@ export function useEditor({
     const scope = nodeScope ?? targets;
     const ids = actionTargetIds(scope, mode);
     if (scope.conflict || !ids.length || scope.cards.some((i) => i.reviewBatch)) return;
-    if (scope.guard === 'confirm' && !confirmed) {
-      setNotice(t('confirmScope'));
-      return;
-    }
     const author = instructionFor(scope);
     const usesDraft = task === undefined && !(nodeScope && action);
     const text = task ?? (action ? writingInstruction(action, usesDraft ? author : '') : author);
+    const submittedDraft = action && usesDraft ? text : author;
+    if (action && usesDraft) setInstruction(text, scope);
     const sent = await requestAi(
       mode,
       ids,
@@ -1629,11 +1669,10 @@ export function useEditor({
       depth,
       () => currentDocument() && latestTargets.current.key === targets.key,
       scope.cards,
-      confirmed,
     );
-    if (sent && usesDraft && author)
+    if (sent && usesDraft && submittedDraft)
       setInstructionDraft((old) =>
-        old.key === scope.key && old.text === author ? { key: old.key, text: '' } : old,
+        old.key === scope.key && old.text === submittedDraft ? { key: old.key, text: '' } : old,
       );
   }
   async function requestAi(
@@ -1643,7 +1682,6 @@ export function useEditor({
     depth = expansion,
     valid: (saved: Snapshot) => boolean = () => true,
     cards: SelectionItem[] = nodeItems(ids),
-    confirmed = false,
   ) {
     const generation = documentEpoch.current;
     await flush();
@@ -1651,7 +1689,7 @@ export function useEditor({
     if (!s || switching.current || !isCurrentGeneration(generation)) return;
     const liveIds = new Set(flatten(s.root).map(({ node }) => node.id));
     if (!valid(s) || !ids.length || ids.some((id) => !liveIds.has(id))) {
-      setNotice(t('scopeChanged'));
+      setNotice(t('scopeChanged'), 'warning');
       return;
     }
     stateEpoch.current++;
@@ -1672,7 +1710,7 @@ export function useEditor({
           item,
         ));
       if (!currentDocument(s.token) || !valid(s)) {
-        setNotice(t('scopeChanged'));
+        setNotice(t('scopeChanged'), 'warning');
         return;
       }
       signed.push(card.code);
@@ -1686,7 +1724,6 @@ export function useEditor({
       mode,
       instruction: task,
       expansion: depth,
-      confirmed,
     });
     stateEpoch.current++;
     if (switching.current || !isCurrentGeneration(generation)) return;
@@ -1852,7 +1889,15 @@ export function useEditor({
   function keydown(e: React.KeyboardEvent) {
     if (composing(e.nativeEvent) || composingNodes.current.size) return;
     const target = e.target as HTMLElement;
-    if (target.closest('.mw-flow,.mw-node-menu')) return;
+    const historyKey =
+      (e.ctrlKey || e.metaKey) &&
+      /^[zy]$/i.test(e.key) &&
+      (target === editorElement.current ||
+        !!target.closest(
+          '.mw-feedback, .mw-writing-dock:is([data-phase="idle"], [data-phase="selected"]), .mw-preview article p[data-node-id]',
+        )) &&
+      !target.closest('input,textarea,select,[contenteditable=true]');
+    if (!historyKey && target.closest('.mw-flow,.mw-node-menu')) return;
     // The map owns unmodified Space from keydown through keyup, including on a blank surface.
     if (e.key === ' ' && board.current?.contains(target)) return;
     if (e.key === '?' && !target.closest('input,textarea,select,[contenteditable=true]')) {
@@ -1876,12 +1921,6 @@ export function useEditor({
       navigation.center();
       return;
     }
-    const historyKey =
-      (e.ctrlKey || e.metaKey) &&
-      /^[zy]$/i.test(e.key) &&
-      (target === editorElement.current ||
-        !!target.closest('.mw-notice, .mw-preview article p[data-node-id]')) &&
-      !target.closest('input,textarea,select,[contenteditable=true]');
     const command = nodeCommand(
       e.nativeEvent,
       focused || historyKey || e.key === 'Escape',
@@ -1974,7 +2013,7 @@ export function useEditor({
       if (locked || !currentDocument(token)) return;
       await flushNow();
       if (!currentDocument(token)) {
-        setNotice(t('scopeChanged'));
+        setNotice(t('scopeChanged'), 'warning');
         return;
       }
       const s = snapRef.current!;
@@ -1985,8 +2024,11 @@ export function useEditor({
       });
       if (!result || (!currentDocument(token) && !currentDocument(result.token))) return;
       accept(result);
-      setNotice('');
-      setMoved({ title: numbers.get(move.id)?.title ?? '', token: result.token });
+      showFeedback({
+        type: 'moved',
+        title: numbers.get(move.id)?.title ?? '',
+        token: result.token,
+      });
     });
   }
   useEffect(() => {
@@ -2080,7 +2122,8 @@ export function useEditor({
     if (!r) return;
     if (format === 'text') {
       await navigator.clipboard.writeText(r.text);
-      setNotice(t('copied'));
+      if (!currentDocument()) return;
+      setNotice(t('copied'), 'copy');
       setExportReview(null);
       openDrawer(null);
       return;
@@ -2092,7 +2135,7 @@ export function useEditor({
     link.download = r.filename.split(/[/\\]/).pop()!;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
-    setNotice(`${t('exportHint')}：${r.filename}`);
+    setNotice(`${t('exportHint')}：${r.filename}`, 'import');
     setExportReview(null);
     openDrawer(null);
   }
@@ -2113,7 +2156,7 @@ export function useEditor({
     });
   }
   async function decideBulk(targets: BulkTarget[], adopt: boolean) {
-    if (revising.length) setNotice(t('bulkWaiting'));
+    if (revising.length) setNotice(t('bulkWaiting'), 'warning');
     return decideSuggestions(adopt, 'suggestion-bulk', { targets, adopt });
   }
   async function decideSuggestions(adopt: boolean, endpoint: string, payload: object) {
@@ -2127,6 +2170,7 @@ export function useEditor({
         suggestions: ReviewedBatch[];
         suggestionToken?: string;
         queueNotice?: string | null;
+        queueWarning?: boolean;
         decision?: BulkResult;
       }>(endpoint, { path: s.path, revision: s.revision, token: s.token, ...payload });
       if (!currentDocument()) return;
@@ -2146,6 +2190,10 @@ export function useEditor({
         }));
       }
       if (!result.suggestions.length) {
+        const app = editorElement.current;
+        const active = app?.ownerDocument?.activeElement;
+        if (active?.closest('.mw-writing-dock') && app?.contains(active))
+          focusWithoutSelecting(app);
         openDrawer(null);
         setNotice('');
       } else if (result.decision) {
@@ -2162,6 +2210,7 @@ export function useEditor({
           ]
             .filter(Boolean)
             .join(' · '),
+          total ? 'warning' : undefined,
         );
       }
     });
@@ -2244,7 +2293,7 @@ export function useEditor({
     return operations.current.run(async () => {
       if (!currentDocument()) return;
       if (locked) {
-        setNotice(t('pasteLocked'));
+        setNotice(t('pasteLocked'), 'lock');
         return;
       }
       await flushNow();
@@ -2290,6 +2339,7 @@ export function useEditor({
         setPasteFeedback({ stage: 'section', at, token, text: options.draftText });
       } else if (result.receipt) {
         setPasteFeedback({ stage: 'done', at, token, receipt: result.receipt });
+        showFeedback({ type: 'paste' });
         navigation.markReading(at.id, at.reading);
         if (result.receipt.kind === 'sections') {
           const parent = flatten(result.snapshot.root).find((r) => r.node.id === at.id)?.node;
@@ -2328,7 +2378,7 @@ export function useEditor({
     const at = pastePlace(id);
     if (!at || !snapshot || !currentDocument()) return;
     if (locked) {
-      setNotice(t('pasteLocked'));
+      setNotice(t('pasteLocked'), 'lock');
       return;
     }
     if (readable) {
@@ -2351,6 +2401,7 @@ export function useEditor({
     focusWithoutSelecting(element.querySelector<HTMLElement>('.mw-node-title') ?? element);
     setNotice('');
     setPasteFeedback({ stage: 'keyboard', at, token: snapshot.token, view });
+    showFeedback({ type: 'paste' });
   }
   function paste(event: React.ClipboardEvent) {
     const target = event.target as HTMLElement;
@@ -2384,7 +2435,7 @@ export function useEditor({
       return;
     }
     if (locked) {
-      setNotice(t('pasteLocked'));
+      setNotice(t('pasteLocked'), 'lock');
       return;
     }
     const destination = at;
@@ -2434,7 +2485,7 @@ export function useEditor({
     link.download = result.filename.split(/[/\\]/).pop()!;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
-    setNotice(`${t('exportHint')}：${result.filename}`);
+    if (currentDocument()) setNotice(`${t('exportHint')}：${result.filename}`, 'import');
   }
   async function importFile(file: File) {
     if (starting.current || locked) return;
@@ -2465,6 +2516,8 @@ export function useEditor({
     stateEpoch.current++;
     knownSuggestions.current = undefined;
     setSuggestions([]);
+    setReviewSummary(undefined);
+    dismissFeedback();
     setDrawer(null);
     let next: Snapshot | null | undefined;
     try {
@@ -2511,7 +2564,10 @@ export function useEditor({
     const result = await call<State>('state');
     if (result.snapshot && draft.current) {
       prepareMerge(result.snapshot);
-      if (!conflictSnapshot.current) await flush();
+      if (!conflictSnapshot.current) {
+        await flush();
+        setError('');
+      }
     }
   }
   function prepareMerge(latest: Snapshot) {
@@ -2550,6 +2606,7 @@ export function useEditor({
     setConflicts([]);
     prepareMerge(latest);
     await flush();
+    setError('');
     openDrawer(null);
   }
   async function restoreDraft() {
@@ -2744,8 +2801,9 @@ export function useEditor({
     setLocked(result.locked);
   }
   return {
-    deletion,
-    setDeletion,
+    deletion: feedback?.type === 'deleted' ? feedback : undefined,
+    feedback,
+    dismissFeedback,
     tabInfo,
     newHeading,
     headingText,
@@ -2870,14 +2928,10 @@ export function useEditor({
     syncSelection,
     selectionCard,
     pickScope,
-    selectSectionBody,
-    setSectionScope,
     scopeModel,
     onAiSubmitted,
     dropNode,
-    moved,
-    setMoved,
-    notice,
+    notice: feedback?.type === 'status' ? feedback.message : '',
     setNotice,
     selection,
     targets,
@@ -2963,6 +3017,7 @@ export function useEditor({
     dismissPollError,
     loaded,
     localError,
+    setLocalError,
     composition,
     composingNodes,
     arabic,

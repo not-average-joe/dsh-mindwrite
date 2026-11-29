@@ -1,19 +1,13 @@
-import React, {
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { maxWritingInstruction } from '../../model.ts';
 import { AiReview } from './AiReview.tsx';
 import { GenerationProgress } from './GenerationProgress.tsx';
 import { ActionButton, type WithEditor } from './toolbar.tsx';
 import { SelectionBar } from './SelectionBar.tsx';
-import { ScopeGuard } from './ScopeGuard.tsx';
-import { WritingActions, type ActionRow } from './WritingActions.tsx';
+import { WritingActions } from './WritingActions.tsx';
 import { Icon } from './Icon.tsx';
 import { itemKey } from '../selection.ts';
+import { useWritingPresets } from '../hooks/useWritingPresets.ts';
 import { scopeLocation } from '../scope-presentation.ts';
 import { composing } from '../keyboard.ts';
 import type { useBlockQuotes } from '../hooks/useBlockQuotes.ts';
@@ -32,15 +26,11 @@ export function WritingDock({
 }) {
   const text = c.instructionFor(c.targets);
   const [focused, setFocused] = useState(false);
-  const [consent, setConsent] = useState('');
   const input = useRef<HTMLTextAreaElement>(null);
   const composingUntil = useRef(0);
-  const scopeKey = JSON.stringify([c.targets.key, c.snapshot?.token]);
-  const guarded = c.targets.guard === 'confirm';
   const selected = c.targets.cards.length > 0;
   const writable = !c.chatOnlySelection && !!c.targets.bodyIds.length;
   const quoted = selected && c.targets.cards.every((i) => quotes.quotedItems.has(itemKey(i)));
-  const confirmed = covered ? consent === scopeKey : quoted;
   const fillReason = c.locked
     ? c.t('progressLock')
     : c.busy
@@ -51,38 +41,11 @@ export function WritingDock({
           ? c.t('readOnlyPrompt')
           : '';
   const reason =
-    fillReason ||
-    (guarded && !confirmed
-      ? c.t('confirmScope')
-      : !covered && !quoted
-        ? c.t(quotes.syncing ? 'syncActions' : 'scopeMissing')
-        : '');
+    fillReason || (!covered && !quoted ? c.t(quotes.syncing ? 'syncActions' : 'scopeMissing') : '');
   const visible = c.tabInfo.tab.visible !== false;
   const reviewing = !!c.review.current && c.drawer === 'ai-review';
-  const summary = !c.aiReviewCount && c.reviewSummary;
-  const active = !covered && visible && selected && !c.locked && !reviewing;
-  const latest = useRef({ c, host, fillReason, covered });
-  latest.current = { c, host, fillReason, covered };
-  const row = useMemo<ActionRow>(
-    () => ({
-      style: c.uiStyle,
-      language: c.language,
-      t: c.t,
-      reason: fillReason,
-      fill(action) {
-        const { c, host, fillReason, covered } = latest.current;
-        if (fillReason || !c.currentDocument()) return;
-        if (covered) {
-          c.setInstruction(
-            [c.instructionFor(c.targets), action.instruction].filter(Boolean).join('\n'),
-          );
-          input.current?.focus();
-        } else if (!host.appendInstruction?.(host.sessionId, action.instruction))
-          c.setNotice(c.t('draftAppendFailed'));
-      },
-    }),
-    [c.language, c.uiStyle, fillReason],
-  );
+  const row = useWritingPresets(c, host, quotes, covered, reason);
+  const active = !covered && visible && !reviewing && (selected || !!row.feedback);
   const bridge = host.writingBridge;
   const mounted = useSyncExternalStore(
     bridge?.subscribe ?? noSubscription,
@@ -94,25 +57,16 @@ export function WritingDock({
     [active, bridge, host.sessionId, row],
   );
   useEffect(() => {
-    setConsent('');
     setFocused(false);
-  }, [scopeKey, covered]);
+  }, [c.targets.key, c.snapshot?.token, covered]);
   useLayoutEffect(() => {
     if (focused) input.current?.focus({ preventScroll: true });
   }, [focused]);
   function send() {
     if (!covered || reason || !text.trim()) return;
-    void c.perform(() => c.ai('polish', { confirmed: guarded && confirmed }));
+    void c.perform(() => c.ai('polish'));
   }
-  const phase = c.locked
-    ? 'generating'
-    : reviewing
-      ? 'review'
-      : summary
-        ? 'summary'
-        : selected
-          ? 'selected'
-          : 'idle';
+  const phase = c.locked ? 'generating' : reviewing ? 'review' : selected ? 'selected' : 'idle';
   const ready = new Set(c.progress?.batch.entries.map((e) => e.id));
   const unchanged = new Set(c.progress?.unchanged);
   function stageChip(id: string) {
@@ -222,36 +176,6 @@ export function WritingDock({
           </>
         ) : reviewing ? (
           <AiReview editor={c} />
-        ) : summary ? (
-          <div className="mw-flow-head mw-summary">
-            <Icon name="check" />
-            <div className="mw-summary-title">
-              <strong>{c.t('reviewDone')}</strong>
-              {summary.historyIds.length > 0 && <small>{c.t('summaryWritten')}</small>}
-            </div>
-            <span>
-              {c
-                .t('summaryCounts')
-                .replace('{a}', String(summary.adopted))
-                .replace('{d}', String(summary.discarded))}
-              {summary.edited > 0 &&
-                ' · ' + c.t('summaryEdited').replace('{n}', String(summary.edited))}
-            </span>
-            {summary.historyIds.length > 0 && (
-              <ActionButton
-                editor={c}
-                label="undoReview"
-                disabled={
-                  c.snapshot?.undoAdoptionId !== summary.historyIds.at(-1) ||
-                  c.snapshot?.token !== summary.token
-                }
-                action={c.undoReview}
-              />
-            )}
-            <button className="mw-primary" onClick={() => c.setReviewSummary(undefined)}>
-              {c.t('doneReview')}
-            </button>
-          </div>
         ) : (
           <>
             <div className="mw-flow-head">
@@ -325,20 +249,6 @@ export function WritingDock({
                 </button>
               )}
             </div>
-            {selected && c.targets.guard !== 'normal' && !(guarded && confirmed) && (
-              <ScopeGuard
-                editor={c}
-                confirm={() => {
-                  if (covered) {
-                    setConsent(scopeKey);
-                    setFocused(true);
-                  } else
-                    void c.perform(async () => {
-                      await quotes.confirm();
-                    });
-                }}
-              />
-            )}
             {covered && focused && selected && writable && (
               <>
                 <textarea
@@ -347,7 +257,7 @@ export function WritingDock({
                   aria-label={c.t('instruction')}
                   placeholder={c.t('writingPlaceholder')}
                   value={text}
-                  maxLength={5000}
+                  maxLength={maxWritingInstruction}
                   onChange={(e) => c.setInstruction(e.target.value)}
                   onCompositionEnd={() => {
                     composingUntil.current = Date.now() + 60;
@@ -365,7 +275,7 @@ export function WritingDock({
                       return;
                     e.preventDefault();
                     e.stopPropagation();
-                    if (!guarded && !e.repeat) send();
+                    if (!e.repeat) send();
                   }}
                 />
                 <div className="mw-flow-compose">
@@ -376,10 +286,8 @@ export function WritingDock({
               </>
             )}
             {!covered && selected && !mounted && <WritingActions {...row} />}
-            {selected && (!writable || (!covered && !!reason) || (guarded && confirmed)) && (
-              <small className="mw-flow-hint">
-                {reason || c.t(guarded && confirmed ? 'scopeReady' : 'nativeHint')}
-              </small>
+            {selected && (!writable || (!covered && !!reason)) && (
+              <small className="mw-flow-hint">{reason}</small>
             )}
           </>
         )}

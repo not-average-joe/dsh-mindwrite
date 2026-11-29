@@ -824,6 +824,7 @@ export class DocumentStore {
       batches,
       damaged,
       queueNotice,
+      queueWarning: !!(waiting && !showDeferred && !damaged && !conflicts.size),
     };
   }
   private async draftFile(key: string, sessionId: string, snapshot: Snapshot) {
@@ -1206,10 +1207,15 @@ export class DocumentStore {
       );
       if (known === suggestionToken) return { suggestionToken };
     }
-    const { suggestions, queueNotice } = await this.reviewList(key, sessionId, snapshot);
+    const { suggestions, queueNotice, queueWarning } = await this.reviewList(
+      key,
+      sessionId,
+      snapshot,
+    );
     return {
       suggestions,
       queueNotice,
+      queueWarning: queueWarning || undefined,
       suggestionToken: suggestionToken ?? token(JSON.stringify([suggestions, queueNotice])),
     };
   }
@@ -1221,11 +1227,15 @@ export class DocumentStore {
   }
   private async reviewList(key: string, sessionId: string, snapshot: Snapshot) {
     try {
-      const { batches, queueNotice } = await this.reviewFiles(key, sessionId, snapshot);
-      return { suggestions: this.reviewed(batches), queueNotice };
+      const { batches, queueNotice, queueWarning } = await this.reviewFiles(
+        key,
+        sessionId,
+        snapshot,
+      );
+      return { suggestions: this.reviewed(batches), queueNotice, queueWarning };
     } catch (error) {
       if (!(error instanceof MindError && error.code === 'WITHHELD_CORRUPT')) throw error;
-      return { suggestions: [], queueNotice: error.message };
+      return { suggestions: [], queueNotice: error.message, queueWarning: false };
     }
   }
   async suggestions(key: string, sessionId: string, snapshot: Snapshot) {

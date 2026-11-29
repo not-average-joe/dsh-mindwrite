@@ -1,4 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
+import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import type { SidebarRightTabInfo } from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
@@ -6,6 +7,34 @@ import type { SessionChatHost, SnapshotSource } from './session-chat.ts';
 
 /** Resolve optional rc.3 faces without making them load prerequisites for the writing plugin. */
 type ChatContext = Pick<Context, 'get' | 'sidebarRight'>;
+
+/** The native submit button also obeys blocks raised by other plugins and removed sessions. */
+export function bindComposerBlock(
+  ctx: Pick<Context, 'conversation'> & { sessions: Pick<ISessions, 'binding'> },
+  id: string,
+  removedReason: string,
+): SnapshotSource<string> {
+  const sessionId = id as SessionId;
+  const session = ctx.sessions.binding(sessionId)?.session;
+  let block: SnapshotSource<{ reason: string } | undefined> | undefined;
+  try {
+    block = ctx.conversation?.blocks?.storeFor?.(sessionId);
+  } catch {
+    // A host without this optional registry still validates submit in the session input.
+  }
+  return {
+    getSnapshot: () =>
+      session?.getSnapshot().removed ? removedReason : (block?.getSnapshot?.()?.reason ?? ''),
+    subscribe(notify) {
+      const offSession = session?.subscribe(notify);
+      const offBlock = block?.subscribe?.(notify);
+      return () => {
+        offSession?.();
+        offBlock?.();
+      };
+    },
+  };
+}
 
 export function bindSessionChat(ctx: ChatContext, id: string): SessionChatHost {
   const sessionId = id as SessionId;

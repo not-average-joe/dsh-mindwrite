@@ -10,7 +10,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import type {} from '@deepseek-ai/dsh-client-locale/client';
 import { zh, en } from './locales.ts';
-import { bindSessionChat } from './client/session-chat-host.ts';
+import { bindComposerBlock, bindSessionChat } from './client/session-chat-host.ts';
 import { createWritingBridge, ConversationActions } from './client/components/WritingActions.tsx';
 import { Editor } from './client/Editor.tsx';
 import { documentKey, type Request, type State } from './client/types.ts';
@@ -128,6 +128,7 @@ export function apply(ctx: Context & { connection: ConnectionHandle }) {
           key: id,
           inject: () => ({
             request,
+            bindComposerBlock: (id: string, removed: string) => bindComposerBlock(ctx, id, removed),
             bindSessionChat: (sessionId: string) => bindSessionChat(ctx, sessionId),
             readInput: (sessionId: string) => sessionInput(sessionId)?.state.getSnapshot(),
             readComposer,
