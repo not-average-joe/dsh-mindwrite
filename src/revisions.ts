@@ -11,7 +11,9 @@ export interface RevisionRow {
   flags: ('新增' | '删除' | '合并' | '移动' | '文字修改' | '未改动')[];
   sourceIds: string[];
 }
-export function revisionRows(document: Pick<MindDocument, 'root' | 'sourceRoot'>): RevisionRow[] {
+export function revisionRows(
+  document: Pick<MindDocument, 'root' | 'sourceRoot' | 'originalNumbering'>,
+): RevisionRow[] {
   const currentRows = flatten(document.root),
     oldRows = document.sourceRoot ? flatten(document.sourceRoot) : [];
   const current = currentRows.filter((r) => r.depth === 2),
@@ -19,7 +21,7 @@ export function revisionRows(document: Pick<MindDocument, 'root' | 'sourceRoot'>
     oldIds = new Set(old.map((r) => r.node.id));
   const currentNumbers = numbering(document.root),
     oldNumbers = document.sourceRoot ? numbering(document.sourceRoot) : new Map();
-  const checks = checkReferences(document.root);
+  const checks = checkReferences(document.root, !!document.originalNumbering);
   function text(node: MindNode, original: boolean): string {
     const nums = original ? oldNumbers : currentNumbers;
     return flatten(node)

@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef } from 'react';
 import { Button, Pill } from '@deepseek-ai/dsh-client-ui-primitives';
 import { composing, modifierKey } from '../keyboard.ts';
-import { DocumentProfile } from './DocumentProfile.tsx';
+import { DocumentProfile, OriginalProfile } from './DocumentProfile.tsx';
 import { documentTypes, profileLabel } from '../../document-profile.ts';
 import { Icon, type IconName } from './Icon.tsx';
 import { ChoiceMenu } from './ChoiceMenu.tsx';
@@ -134,35 +134,66 @@ export function CompactToolbar({
             else void c.perform(() => c.selectDocument(path));
           }}
         />
-        {c.snapshot && (
+        {c.snapshot?.originalNumbering ? (
           <span className="mw-profile-switch">
-            <DocumentTypeMenu key={c.snapshot.path} editor={c} />
             <Pill
-              className="mw-profile-tag"
-              aria-label={c.t('documentProfile')}
-              title={c.t('documentProfile')}
+              className="mw-profile-tag mw-original-tag"
+              data-irregular={!!c.snapshot.originalNumbering.irregular}
+              aria-label={c.t('originalMode')}
+              title={c.t('originalMode')}
+              aria-haspopup="dialog"
               aria-expanded={c.drawer === 'profile'}
-              disabled={c.locked}
               onClick={() => c.openDrawer(c.drawer === 'profile' ? null : 'profile')}
             >
-              <Icon name="settings" />
+              {c.t('originalManuscript')}
               <span className="mw-scheme-label">
-                {' '}
-                ·{' '}
-                {c.scheme === 'none'
-                  ? c.t('none')
-                  : c.scheme === 'heading'
-                    ? '一、（一）'
-                    : c.scheme === 'decimal'
-                      ? '1 / 1.1'
-                      : c.t('chapterArticle')}
+                {' · '}
+                {c.snapshot.originalNumbering.irregular
+                  ? c.t('originalIrregular')
+                  : c.snapshot.originalNumbering.levels
+                      .map((s) => s.trim())
+                      .filter(Boolean)
+                      .slice(0, 2)
+                      .join('') || c.t('none')}
               </span>
+              <Icon name="down" />
             </Pill>
           </span>
+        ) : (
+          c.snapshot && (
+            <span className="mw-profile-switch">
+              <DocumentTypeMenu key={c.snapshot.path} editor={c} />
+              <Pill
+                className="mw-profile-tag"
+                aria-label={c.t('documentProfile')}
+                title={c.t('documentProfile')}
+                aria-expanded={c.drawer === 'profile'}
+                disabled={c.locked}
+                onClick={() => c.openDrawer(c.drawer === 'profile' ? null : 'profile')}
+              >
+                <Icon name="settings" />
+                <span className="mw-scheme-label">
+                  {' '}
+                  ·{' '}
+                  {c.scheme === 'none'
+                    ? c.t('none')
+                    : c.scheme === 'heading'
+                      ? '一、（一）'
+                      : c.scheme === 'decimal'
+                        ? '1 / 1.1'
+                        : c.t('chapterArticle')}
+                </span>
+              </Pill>
+            </span>
+          )
         )}
-        {c.snapshot && c.drawer === 'profile' && (
-          <DocumentProfile editor={c} key={c.snapshot.path} />
-        )}
+        {c.snapshot &&
+          c.drawer === 'profile' &&
+          (c.snapshot.originalNumbering ? (
+            <OriginalProfile editor={c} />
+          ) : (
+            <DocumentProfile editor={c} key={c.snapshot.path} />
+          ))}
         {(c.locked || c.aiReviewCount > 0) && (
           <button type="button" className="mw-top-status" onClick={onFocusDock}>
             {c.locked
@@ -184,12 +215,7 @@ export function CompactToolbar({
           size="sm"
           className="mw-ghost"
           disabled={!hasContent || c.busy}
-          onClick={() =>
-            void c.perform(async () => {
-              c.setExportFilename(c.snapshot!.root.title);
-              c.openDrawer(c.drawer === 'export-formats' ? null : 'export-formats');
-            })
-          }
+          onClick={c.openExportFormats}
         >
           {c.t('export')}
         </Button>
@@ -220,7 +246,12 @@ export function CompactToolbar({
             <button
               key={view}
               aria-pressed={c.view === view}
-              disabled={!hasContent && !(view === 'preview' && c.aiReviewCount)}
+              disabled={
+                !hasContent &&
+                !c.creatingParentId &&
+                !c.structurePreview &&
+                !(view === 'preview' && c.aiReviewCount)
+              }
               onClick={() =>
                 void c.perform(async () => {
                   c.commitSuspendedTitleEdit();

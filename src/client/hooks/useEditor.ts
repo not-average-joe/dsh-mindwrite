@@ -1,3 +1,23 @@
+import {
+  defaultExportFilename,
+  downloadFile,
+  fileBase64,
+  originalWordName,
+  type DownloadedFile,
+  type ExportCard,
+  type ExportFallback,
+  type ExportSourceChoice,
+  type ExportSourcePrompt,
+  type ManuscriptFormat as ExportFormat,
+} from '../manuscript-export.ts';
+import type { ImportMode } from '../../import.ts';
+import { creationParent } from '../../creation-request.ts';
+import {
+  structureCounts,
+  combinedStructureCounts,
+  type StructureCounts,
+} from '../structure-copy.ts';
+import { isProjectedTarget, projectStructure } from '../structure-projection.ts';
 import { reviewKey, type ReviewDraft, type RevisionPin } from '../../suggestions.ts';
 import { useReviewSelection } from '../review-selection.ts';
 import type { PaperMode } from '../paper-projection.ts';
@@ -33,6 +53,7 @@ import { documentKey } from '../types.ts';
 import type { Snapshot, State, EditorProps, Draft } from '../types.ts';
 import { OperationQueue } from '../operation-queue.ts';
 import { useNavigation, type EditorView } from './useNavigation.ts';
+import { useOriginalTables } from './useOriginalTables.ts';
 import type { exportCheck } from '../../export-check.ts';
 import {
   DraftRepository,
@@ -95,7 +116,6 @@ type ExportCheck = ReturnType<typeof exportCheck> & {
   suggestionToken: string;
   pendingCount: number;
 };
-type ExportFormat = 'docx' | 'md' | 'text';
 type SidebarTarget = { path: string; documentId?: string };
 type DocumentSwitch = { pendingSidebar?: SidebarTarget };
 type PastePlace = PasteTarget & { name: string; preamble: boolean; reading?: ReadingAnchor };
@@ -113,6 +133,7 @@ type PasteFeedback = { at: PastePlace; token: string } & (
   | { stage: 'keyboard'; view: EditorView }
 );
 type Feedback =
+  | { type: 'renumbered'; token: string }
   | { type: 'moved'; title: string; token: string }
   | ({ type: 'deleted'; token: string } & Pick<DeletionReceipt, 'nodeCount' | 'pendingCount'>)
   | { type: 'status'; message: string; icon?: 'lock' | 'warning' | 'copy' | 'import' }
@@ -134,6 +155,7 @@ export function useEditor({
   sessionId,
   useTabInfo,
   readComposer,
+  fileSwitch,
   request,
   initialLanguage,
   languageSource,
@@ -145,6 +167,7 @@ export function useEditor({
   useEffect(() => setLanguage(hostLanguage), [hostLanguage]);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const snapRef = useRef(snapshot);
+  const importReceipt = useRef<Snapshot>();
 
   const [files, setFiles] = useState<State['files']>([]);
   const [generationStarted, setGenerationStarted] = useState<number | null>(null);
@@ -225,12 +248,41 @@ export function useEditor({
     setErrorDetails(details);
   }
   const [exportFilename, setExportFilename] = useState('');
+  const [exportCard, setExportCard] = useState<ExportCard>('docx');
+  const [preserveOriginal, setPreserveOriginal] = useState(true);
+  const [trackChanges, setTrackChanges] = useState(false);
+  const [exportSource, setExportSource] = useState<File>();
+  const [exportLocation, setExportLocation] = useState<ExportFallback>();
+  const [sourcePrompt, setSourcePrompt] = useState<ExportSourcePrompt>();
+  const [exportReceipt, setExportReceipt] =
+    useState<Pick<DownloadedFile, 'filename' | 'fallbacks' | 'missingFonts'>>();
+  const hasOriginalWord = !!originalWordName(snapshot);
+  function openExportFormats() {
+    if (drawer === 'export-formats') return openDrawer(null);
+    setExportFilename(defaultExportFilename(snapshot, 'docx', language));
+    setExportCard('docx');
+    setPreserveOriginal(hasOriginalWord);
+    setTrackChanges(false);
+    setExportSource(undefined);
+    setSourcePrompt(undefined);
+    setExportReceipt(undefined);
+    setExportReview(null);
+    openDrawer('export-formats');
+  }
+  function chooseExportCard(next: ExportCard) {
+    if (exportFilename === defaultExportFilename(snapshot, exportCard, language))
+      setExportFilename(defaultExportFilename(snapshot, next, language));
+    setExportCard(next);
+  }
+
   const [suggestions, setSuggestions] = useState<ReviewedBatch[]>([]);
   const [reviewSummary, setReviewSummary] = useState<{
     adopted: number;
     discarded: number;
     edited: number;
     historyIds: string[];
+    owner: string;
+    structure?: { counts: StructureCounts; splitParentIds: string[] };
     token: string;
   }>();
   const [paperMode, setPaperMode] = useState<PaperMode>('markup');
@@ -337,7 +389,9 @@ export function useEditor({
   const profile = profileFor(snapshot ?? {}, preferences.scheme);
   const t = (key: CopyKey) => documentCopy(language, profile.type, key);
   const scheme = profile.scheme;
-  const pageStyle = preferences.layout ?? profile.layout;
+  const pageStyle = snapshot?.originalNumbering
+    ? 'standard'
+    : (preferences.layout ?? profile.layout);
   const [editing, setEditing] = useState<string>();
   const [newHeading, setNewHeading] = useState<NewHeading>();
   const headingText = useRef('');
@@ -460,6 +514,7 @@ export function useEditor({
   const focusRequest = useRef(0);
   const inputFile = useRef<HTMLInputElement>(null);
   const rows = useMemo(() => (snapshot ? flatten(snapshot.root) : []), [snapshot?.root]);
+  const originalTableText = useOriginalTables(snapshot, rows, request, sessionId);
   const displayRoot = useMemo(
     () =>
       snapshot && newHeading?.owner === documentKey(snapshot)
@@ -477,8 +532,44 @@ export function useEditor({
             profile.legacy && arabic,
           )
         : new Map<string, import('../../numbering.ts').NumberedTitle>(),
-    [displayRoot, profile.legacy, profile.matchPosition, profile.prefixes, scheme, arabic],
+    [
+      displayRoot,
+      profile.legacy,
+      profile.matchPosition,
+      profile.prefixes,
+      profile.originalNumbering,
+      scheme,
+      arabic,
+    ],
   );
+  const structurePreview = useMemo(
+    () =>
+      drawer === 'ai-review' && snapshot && displayRoot === snapshot.root
+        ? projectStructure(
+            displayRoot,
+            review.current,
+            { ...profile, scheme: profile.legacy ? 'official' : scheme },
+            profile.legacy && arabic,
+            numbers,
+          )
+        : undefined,
+    [
+      numbers,
+      displayRoot,
+      snapshot?.root,
+      review.current,
+      drawer,
+      profile.legacy,
+      profile.matchPosition,
+      profile.prefixes,
+      profile.originalNumbering,
+      scheme,
+      arabic,
+    ],
+  );
+  const liveProjection = useRef(structurePreview);
+  liveProjection.current = structurePreview;
+  const creatingParentId = locked && !structurePreview ? activeScope.creatingParentId : undefined;
   const reviewStatuses = useMemo(() => {
     const result = new Map<string, 'applied' | 'pending' | 'processing' | 'conflict'>();
     const pending = new Map<string, Set<number> | 'whole'>();
@@ -516,9 +607,16 @@ export function useEditor({
     return { result, pending: reviewStatuses.pending, processing };
   }, [reviewStatuses, locked, activeScope, progress]);
   const cardSource = useMemo<MapCardSource>(
-    () => ({ value, numbers, language, legacy: profile.legacy, statuses: reviewStatuses.result }),
+    () => ({
+      value,
+      numbers: structurePreview?.numbers ?? numbers,
+      structureMarks: structurePreview?.marks,
+      language,
+      legacy: profile.legacy,
+      statuses: reviewStatuses.result,
+    }),
     // The editor reads through its mutable draft ref, including IME and retry windows.
-    [numbers, language, profile.legacy, reviewStatuses, draftVersion],
+    [numbers, language, profile.legacy, reviewStatuses, draftVersion, structurePreview],
   );
   const navigation = useNavigation(
     snapshot,
@@ -526,9 +624,11 @@ export function useEditor({
     cardSource,
     review.items,
     structureChange,
-    displayRoot,
+    structurePreview?.root ?? displayRoot,
     !!readComposer,
     sessionId,
+    !!structurePreview,
+    locked,
   );
   const { visible, layout } = navigation;
   const { view, zoom, board, center } = navigation;
@@ -541,7 +641,7 @@ export function useEditor({
     stopDeselect();
     if (source === 'action' && items.length) {
       dismissFeedback();
-      setReviewSummary(undefined);
+      setReviewSummary((old) => (old?.structure ? old : undefined));
     }
     const previous = navigation.currentSelection.current.items;
     const chosen = items.map((i) =>
@@ -630,7 +730,10 @@ export function useEditor({
       let position: string;
       if (!heading.depth) position = t('targetDocument');
       else if (node.kind === 'preamble') position = t('targetPreamble');
-      else if (scheme === 'none')
+      else if (profile.originalNumbering) {
+        names.set(node.id, heading.prefix + title);
+        continue;
+      } else if (scheme === 'none')
         position = heading.path
           .map((n, i) =>
             t(i === 0 ? 'chapterPosition' : i === 1 ? 'sectionPosition' : 'itemPosition').replace(
@@ -643,7 +746,7 @@ export function useEditor({
       names.set(node.id, title && title !== position ? position + ' ' + title : position);
     }
     return names;
-  }, [rows, numbers, draftVersion, profile.legacy, language, scheme]);
+  }, [rows, numbers, draftVersion, profile.legacy, profile.originalNumbering, language, scheme]);
   function targetName(id: string) {
     return targetNames.get(id) ?? t('referenceDeleted');
   }
@@ -677,19 +780,21 @@ export function useEditor({
   }, [fileKey, aiReviewCount, onboarding.offer]);
   useEffect(() => setReviewSummary(undefined), [fileKey]);
   useEffect(() => {
-    if (!locked && !aiReviewCount && reviewSummary) showFeedback({ type: 'review' });
+    if (!locked && !aiReviewCount && reviewSummary && !reviewSummary.structure)
+      showFeedback({ type: 'review' });
   }, [reviewSummary, aiReviewCount, locked]);
   function enterReview(key = review.current?.key) {
     if (!key) return;
     review.select(key);
-    setView('preview');
+    const field = review.byKey.get(key)?.entry.field;
+    if (field !== 'structure' && field !== 'title') setView('preview');
     openDrawer('ai-review');
   }
-  function announceSuggestions() {
+  function announceSuggestions(field = review.current?.entry.field) {
     setReviewSummary(undefined);
     setPaperMode('markup');
     openDrawer('ai-review');
-    setView('preview');
+    if (field !== 'structure' && field !== 'title') setView('preview');
   }
   // One paper activation entry point for pointer, touch and keyboard.
   function activatePaperSuggestion(key: string) {
@@ -700,11 +805,14 @@ export function useEditor({
   }
   const wasLocked = useRef(false);
   const priorBatches = useRef(new Set<string>());
+  const stagedReview =
+    useRef<Pick<State, 'suggestions' | 'suggestionToken' | 'queueNotice' | 'queueWarning'>>();
   useEffect(() => {
     if (wasLocked.current && !locked) {
-      if (aiReviewCount) announceSuggestions();
+      if (aiReviewCount) announceSuggestions(suggestions.at(-1)?.entries[0]?.field);
       else if (!stoppedGeneration.current && !integrityAlert && snapRef.current)
         setReviewSummary({
+          owner: fileKey,
           adopted: 0,
           discarded: 0,
           edited: 0,
@@ -914,6 +1022,10 @@ export function useEditor({
       setDiagnosticsState(null);
       setSearchOpen(false);
     }
+    if (value !== 'export' && value !== 'export-formats') {
+      setExportSource(undefined);
+      setSourcePrompt(undefined);
+    }
     setDrawer(value);
     setMenu(false);
   }
@@ -933,8 +1045,8 @@ export function useEditor({
     [numbers, profile.legacy],
   );
   const references = useMemo(
-    () => (snapshot ? checkReferences(snapshot.root) : []),
-    [snapshot?.root],
+    () => (snapshot ? checkReferences(snapshot.root, !!snapshot.originalNumbering) : []),
+    [snapshot?.root, snapshot?.originalNumbering],
   );
   const selected = rows.find((r) => r.node.id === selection[selection.length - 1])?.node;
   const call = useCallback(
@@ -1003,10 +1115,11 @@ export function useEditor({
       result.queueNotice ? { message: result.queueNotice, warning: !!result.queueWarning } : null,
     );
   }
-  function accept(s: Snapshot, recovered = false, fromDisk = false) {
+  function accept(s: Snapshot, recovered = false, fromDisk = false, historyFrom?: string) {
     const old = snapRef.current;
     const same = documentKey(old) === documentKey(s);
-    if (!fromDisk && old && (!same || old.revision > s.revision)) return;
+    if (!fromDisk && old && (!same || (old.revision > s.revision && historyFrom !== old.token)))
+      return;
     if (same && fromDisk && old?.token !== s.token) navigation.keepReading();
     if (!fromDisk || !same) navigation.resumeLayout();
     if (same && old?.detection && !s.detection)
@@ -1024,6 +1137,7 @@ export function useEditor({
       setIntegrityAlert(null);
       documentEpoch.current++;
       priorBatches.current = new Set();
+      stagedReview.current = undefined;
       wasLocked.current = false;
       stopDeselect();
       navigation.setSelection([]);
@@ -1062,6 +1176,11 @@ export function useEditor({
       setSuggestions([]);
       setPaperMode('markup');
       setQueueNotice(null);
+      setExportSource(undefined);
+      setSourcePrompt(undefined);
+      setExportLocation(undefined);
+      setExportReceipt(undefined);
+      setExportReview(null);
       setDrawer(null);
       setSearchOpen(false);
       setDiagnostics(null);
@@ -1077,6 +1196,12 @@ export function useEditor({
     if (s.deletionReviews) {
       acceptSuggestions(s.deletionReviews);
       reviewSnapshot.current = s.token;
+    }
+    if (importReceipt.current && documentKey(importReceipt.current) === documentKey(s)) {
+      const { detection, importSummary } = importReceipt.current;
+      importReceipt.current = undefined;
+      s = { ...s, detection, importSummary };
+      if (!s.originalNumbering) setDiagnostics('import');
     }
     snapRef.current = s;
     setSnapshot(s);
@@ -1136,6 +1261,7 @@ export function useEditor({
           const active = result.scope ?? { ids: [], mode: '', paragraphs: undefined };
           setActiveScope((old) =>
             old.mode === active.mode &&
+            old.creatingParentId === active.creatingParentId &&
             old.ids.length === active.ids.length &&
             old.ids.every((id, i) => id === active.ids[i]) &&
             JSON.stringify(old.paragraphs ?? []) === JSON.stringify(active.paragraphs ?? [])
@@ -1143,16 +1269,22 @@ export function useEditor({
               : active,
           );
           setIntegrityAlert(result.alert ?? null);
-          if (result.suggestions) {
-            // A batch can become visible one poll before the model releases its write lock.
-            // During that interval the author chooses whether to open a returned section.
-            if (
-              !result.locked &&
-              knownSuggestions.current &&
-              result.suggestions.some((b) => !priorBatches.current.has(b.id))
-            )
-              announceSuggestions();
-            acceptSuggestions(result);
+          const queue = result.suggestions ? result : stagedReview.current;
+          if (queue?.suggestions) {
+            const added = queue.suggestions.findLast(
+              (batch) => !priorBatches.current.has(batch.id),
+            );
+            const field = added?.entries[0]?.field;
+            if (result.locked && (field === 'structure' || field === 'title')) {
+              // The host may have published a durable batch before the model
+              // finishes its turn. Reveal it together with enabled review actions.
+              stagedReview.current = queue;
+              knownSuggestions.current = queue.suggestionToken;
+            } else {
+              stagedReview.current = undefined;
+              if (added && knownSuggestions.current && !result.locked) announceSuggestions(field);
+              acceptSuggestions(queue);
+            }
           }
           reviewSnapshot.current = snapRef.current?.token;
           pollHealthRef.current = healthy;
@@ -1538,7 +1670,8 @@ export function useEditor({
         setNewHeading(undefined);
         accept(result);
         if (reason === 'enter' && focus === focusRequest.current && !switching.current) {
-          if (!item.preserveSelection) setSelection([id]);
+          if (!item.preserveSelection)
+            chooseItems([{ nodeId: id, scopeKind: 'node', version: result.token }]);
           navigation.reveal(id, result.root);
           locateSelection(id);
         }
@@ -1601,7 +1734,12 @@ export function useEditor({
     anchor.current = saved.anchor && live.has(saved.anchor.nodeId) ? saved.anchor : undefined;
     chooseItems(items, 'history');
   }
-  async function history(redo = false, aiOnly = false, expectedToken?: string) {
+  async function history(
+    redo = false,
+    aiOnly = false,
+    expectedToken?: string,
+    reopenStructure = false,
+  ) {
     return operations.current.run(async () => {
       if (!currentDocument()) return;
       await flushNow();
@@ -1613,11 +1751,21 @@ export function useEditor({
         token: s.token,
         redo,
         aiOnly,
+        ...(reopenStructure && { reopenStructure }),
       });
       if (!result || (!currentDocument(s.token) && !currentDocument(result.token))) return;
       const step = redo ? s.redoDeletion : result.redoDeletion;
       if (step) knownSuggestions.current = undefined;
-      accept(result);
+      // A byte-exact structure undo restores an earlier revision as well as its tree.
+      accept(result, false, false, s.token);
+      if (result.historyReviews) {
+        acceptSuggestions(result.historyReviews);
+        if (reopenStructure && result.historyReviews.suggestions?.length) {
+          setReviewSummary(undefined);
+          dismissFeedback();
+          openDrawer('ai-review');
+        } else if (!result.historyReviews.suggestions?.length) openDrawer(null);
+      }
       if (result.redoneDeletion)
         showFeedback({ type: 'deleted', ...result.redoneDeletion, token: result.token });
       if (step) {
@@ -1732,6 +1880,11 @@ export function useEditor({
     setActiveScope({
       mode,
       ids,
+      creatingParentId: creationParent(
+        mode,
+        task,
+        cards.filter((i) => !i.readOnly && !i.paragraph).map((i) => i.nodeId),
+      ),
       paragraphs:
         mode === 'polish'
           ? cards.flatMap((i) =>
@@ -1751,9 +1904,9 @@ export function useEditor({
         if (focusRequest.current !== request) return;
         const node = [
           ...(editorElement.current?.querySelectorAll<HTMLElement>(
-            '.mw-node[data-node-id], .mw-block[data-node-id], .mw-preview article [data-node-id]',
+            '.mw-node[data-node-id], .mw-block[data-node-id], .mw-structure-row[data-review-node-id], .mw-preview article [data-node-id]',
           ) ?? []),
-        ].find((element) => element.dataset.nodeId === id);
+        ].find((element) => (element.dataset.nodeId ?? element.dataset.reviewNodeId) === id);
         focusWithoutSelecting(
           node?.querySelector<HTMLElement>('.mw-node-title') ?? node ?? editorElement.current,
         );
@@ -1817,6 +1970,7 @@ export function useEditor({
     if (!(target instanceof HTMLElement) || !editor || !editor.getClientRects().length) return;
     const node =
       editor.contains(target) &&
+      !isProjectedTarget(target, structurePreview) &&
       !target.closest('input,textarea,select,button,a,[contenteditable=true]')
         ? target.closest<HTMLElement>('[data-node-id]')
         : null;
@@ -1842,6 +1996,7 @@ export function useEditor({
       ++focusRequest.current;
       const node =
         editorElement.current?.contains(target) &&
+        !isProjectedTarget(target, liveProjection.current) &&
         !target.closest('input,textarea,select,button,a,[contenteditable=true]')
           ? target.closest<HTMLElement>('[data-node-id]')
           : null;
@@ -1907,7 +2062,9 @@ export function useEditor({
       else openHelp(target);
       return;
     }
-    const interactive = !!target.closest('input,textarea,select,button,a,[contenteditable=true]');
+    const interactive =
+      isProjectedTarget(target, structurePreview) ||
+      !!target.closest('input,textarea,select,button,a,[contenteditable=true]');
     const focused =
       view !== 'preview' && !interactive && !!target.closest('[data-node-id],[data-tree-surface]');
     if (
@@ -2090,7 +2247,12 @@ export function useEditor({
     if (!check) return;
     const filename = cleanFilename(exportFilename || snapRef.current!.root.title);
     setExportFilename(filename);
-    if (!check.pendingCount && !check.health.length && !check.unresolved.length) {
+    if (
+      !check.pendingCount &&
+      !check.incomplete.length &&
+      !check.health.length &&
+      !check.unresolved.length
+    ) {
       await completeExport(format, check, filename);
       return;
     }
@@ -2101,11 +2263,14 @@ export function useEditor({
     format: ExportFormat,
     check: ExportCheck,
     filename = exportFilename,
+    choice?: ExportSourceChoice,
   ) {
-    type Result = { text: string; filename: string; base64: string; mime: string };
-    let r: Result | undefined;
+    type Result = DownloadedFile | { text: string } | ExportSourcePrompt;
+    let result: Result | undefined;
+    const preserve = hasOriginalWord && preserveOriginal && (format === 'docx' || format === 'pdf');
     try {
-      r = await documentRequest<Result>('export', {
+      const sourceContent = preserve && exportSource ? await fileBase64(exportSource) : undefined;
+      result = await documentRequest<Result>('export', {
         scheme,
         format,
         fontSize,
@@ -2114,32 +2279,55 @@ export function useEditor({
         acknowledged: check.token,
         suggestionToken: check.suggestionToken,
         filename,
+        preserveOriginal: preserve,
+        trackChanges: preserve && format === 'docx' && trackChanges,
+        sourceContent,
+        ...(choice &&
+          sourcePrompt &&
+          'sourceDigest' in sourcePrompt && {
+            sourceChoice: choice,
+            sourceDigest: sourcePrompt.sourceDigest,
+          }),
       });
     } catch (e) {
       if ((e as { code?: string }).code !== 'EXPORT_RECHECK') throw e;
+      setSourcePrompt(undefined);
       return reviewExport(format);
     }
-    if (!r) return;
-    if (format === 'text') {
-      await navigator.clipboard.writeText(r.text);
+    if (!result) return;
+    if ('sourceChanged' in result || 'sourceRequired' in result) {
+      setSourcePrompt(result);
+      setExportReview({ ...check, format });
+      if ('sourceRequired' in result) setExportSource(undefined);
+      openDrawer('export-formats');
+      return;
+    }
+    setSourcePrompt(undefined);
+    setExportReview(null);
+    if ('text' in result) {
+      await navigator.clipboard.writeText(result.text);
       if (!currentDocument()) return;
       setNotice(t('copied'), 'copy');
-      setExportReview(null);
       openDrawer(null);
       return;
     }
-    const bytes = Uint8Array.from(atob(r.base64), (c) => c.charCodeAt(0));
-    const url = URL.createObjectURL(new Blob([bytes], { type: r.mime }));
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = r.filename.split(/[/\\]/).pop()!;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 30000);
-    setNotice(`${t('exportHint')}：${r.filename}`, 'import');
-    setExportReview(null);
-    openDrawer(null);
+    downloadFile(result);
+    if (result.fallbacks || result.missingFonts?.length) {
+      const { filename, fallbacks, missingFonts } = result;
+      setExportReceipt({ filename, fallbacks, missingFonts });
+      openDrawer('export-formats');
+    } else {
+      setNotice(`${t('exportHint')}：${result.filename}`, 'import');
+      openDrawer(null);
+    }
   }
-  const download = (format: 'docx' | 'md') => reviewExport(format);
+  function locateExportFallback(item: ExportFallback) {
+    openDrawer(null);
+    setView('preview');
+    chooseItems([pickScope(item.nodeId, item.paragraph || undefined)]);
+    navigation.reveal(item.nodeId);
+    setExportLocation(item);
+  }
   async function decideAi(
     batchId: string,
     entries: ReviewReceipt[],
@@ -2147,7 +2335,8 @@ export function useEditor({
     edit?: SuggestionEdit,
     entireBatch = false,
   ) {
-    return decideSuggestions(adopt, 'suggestion', {
+    const targets = entries.map(({ id, digest }) => ({ batchId, id, digest }));
+    return decideSuggestions(adopt, 'suggestion', targets, {
       batchId,
       reviewed: entries.map(({ id, digest }) => ({ id, digest })),
       adopt,
@@ -2157,9 +2346,19 @@ export function useEditor({
   }
   async function decideBulk(targets: BulkTarget[], adopt: boolean) {
     if (revising.length) setNotice(t('bulkWaiting'), 'warning');
-    return decideSuggestions(adopt, 'suggestion-bulk', { targets, adopt });
+    return decideSuggestions(
+      adopt,
+      'suggestion-bulk',
+      targets.filter((target) => !target.skip),
+      { targets, adopt },
+    );
   }
-  async function decideSuggestions(adopt: boolean, endpoint: string, payload: object) {
+  async function decideSuggestions(
+    adopt: boolean,
+    endpoint: string,
+    targets: Pick<BulkTarget, 'batchId' | 'id' | 'digest'>[],
+    payload: object,
+  ) {
     await operations.current.run(async () => {
       if (!currentDocument()) return;
       await flushNow();
@@ -2175,19 +2374,65 @@ export function useEditor({
       }>(endpoint, { path: s.path, revision: s.revision, token: s.token, ...payload });
       if (!currentDocument()) return;
       stateEpoch.current++;
+      if (adopt && structurePreview && result.snapshot.token !== s.token)
+        navigation.retainReviewedBranches(result.snapshot.root);
       accept(result.snapshot);
       acceptSuggestions(result);
       const count = result.decision?.handled ?? 1;
       if (count) {
         const changed = adopt && result.snapshot.token !== s.token && result.snapshot.adoptionId;
-        setReviewSummary((old) => ({
-          adopted: (old?.adopted ?? 0) + (adopt ? count : 0),
-          discarded: (old?.discarded ?? 0) + (adopt ? 0 : count),
-          edited:
-            (old?.edited ?? 0) + ('edit' in payload && payload.edit !== undefined && adopt ? 1 : 0),
-          token: result.snapshot.token,
-          historyIds: [...(old?.historyIds ?? []), ...(changed ? [changed] : [])],
-        }));
+        const groups = [];
+        if (changed) {
+          // A chapter decision can include several groups and skip others.
+          // Only count the requested receipts that actually left the queue.
+          const remaining = new Set(
+            result.suggestions.flatMap((batch) =>
+              batch.entries.map((entry) => reviewKey(batch.id, entry.id)),
+            ),
+          );
+          for (const target of targets) {
+            const key = reviewKey(target.batchId, target.id);
+            const item = review.byKey.get(key);
+            if (remaining.has(key) || item?.entry.digest !== target.digest) continue;
+            const preview =
+              key === structurePreview?.key
+                ? structurePreview
+                : projectStructure(
+                    s.root,
+                    item,
+                    { ...profile, scheme: profile.legacy ? 'official' : scheme },
+                    profile.legacy && arabic,
+                    numbers,
+                  );
+            if (preview) groups.push(preview);
+          }
+        }
+        const counts = groups.map(structureCounts);
+        const splitParents = groups.flatMap((group) =>
+          [...group.marks.values()].filter((mark) => mark.kind === 'split').map((mark) => mark.id),
+        );
+        setReviewSummary((previous) => {
+          const old =
+            previous?.owner === fileKey && previous.token === s.token ? previous : undefined;
+          return {
+            owner: fileKey,
+            structure: counts.length
+              ? {
+                  counts: combinedStructureCounts([old?.structure?.counts ?? {}, ...counts]),
+                  splitParentIds: [
+                    ...new Set([...(old?.structure?.splitParentIds ?? []), ...splitParents]),
+                  ],
+                }
+              : old?.structure,
+            adopted: (old?.adopted ?? 0) + (adopt ? count : 0),
+            discarded: (old?.discarded ?? 0) + (adopt ? 0 : count),
+            edited:
+              (old?.edited ?? 0) +
+              ('edit' in payload && payload.edit !== undefined && adopt ? 1 : 0),
+            token: result.snapshot.token,
+            historyIds: [...(old?.historyIds ?? []), ...(changed ? [changed] : [])],
+          };
+        });
       }
       if (!result.suggestions.length) {
         const app = editorElement.current;
@@ -2238,6 +2483,23 @@ export function useEditor({
       if (layout !== (preferencesRef.current.layout ?? profileFor(snapRef.current!).layout))
         updatePreferences({ layout });
       openDrawer(null);
+    });
+  }
+  async function updateOriginalNumbering(endpoint: 'original-convert' | 'original-renumber') {
+    await operations.current.run(async () => {
+      if (!currentDocument()) return;
+      await flushNow();
+      const s = snapRef.current;
+      if (!s?.originalNumbering || !currentDocument()) return;
+      const result = await documentRequest<Snapshot>(endpoint, {
+        revision: s.revision,
+        token: s.token,
+      });
+      if (!result || !currentDocument() || documentKey(result) !== documentKey(s)) return;
+      accept(result);
+      openDrawer(null);
+      if (endpoint === 'original-renumber' && result.token !== s.token)
+        showFeedback({ type: 'renumbered', token: result.token });
     });
   }
   async function setExpansionDefault(value: Expansion) {
@@ -2406,8 +2668,9 @@ export function useEditor({
   function paste(event: React.ClipboardEvent) {
     const target = event.target as HTMLElement;
     if (
+      isProjectedTarget(target, structurePreview) ||
       target.closest(
-        'input,textarea,select,.mw-inline-editor,[role="textbox"],[contenteditable]:not([contenteditable="false"]),[data-review-key]',
+        'input,textarea,select,.mw-inline-editor,[role="textbox"],[contenteditable]:not([contenteditable="false"])',
       )
     )
       return;
@@ -2468,40 +2731,41 @@ export function useEditor({
     setRevisionData(await call('revisions'));
     openDrawer('revisions');
   }
-  async function exportRevisions() {
+  async function exportRevisions(filename?: string) {
     await flush();
+    if (!currentDocument()) return;
     const s = snapRef.current!;
-    const result = await call<{ filename: string; base64: string; mime: string }>(
-      'export-revisions',
-      { revision: s.revision, token: s.token, onlyChanges },
-    );
-    const url = URL.createObjectURL(
-      new Blob([Uint8Array.from(atob(result.base64), (c) => c.charCodeAt(0))], {
-        type: result.mime,
-      }),
-    );
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = result.filename.split(/[/\\]/).pop()!;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 30000);
-    if (currentDocument()) setNotice(`${t('exportHint')}：${result.filename}`, 'import');
+    const result = await documentRequest<DownloadedFile>('export-revisions', {
+      revision: s.revision,
+      token: s.token,
+      onlyChanges,
+      filename,
+    });
+    if (!result) return;
+    downloadFile(result);
+    setNotice(`${t('exportHint')}：${result.filename}`, 'import');
+    if (drawer === 'export-formats') openDrawer(null);
   }
-  async function importFile(file: File) {
+  async function importFile(file: File, importMode: ImportMode) {
     if (starting.current || locked) return;
     starting.current = true;
     try {
       await flush();
-      const content = /\.docx$/i.test(file.name)
-        ? btoa(
-            Array.from(new Uint8Array(await file.arrayBuffer()), (b) =>
-              String.fromCharCode(b),
-            ).join(''),
-          )
-        : await file.text();
-      if (!(await switchDocument(() => call<Snapshot>('import', { filename: file.name, content }))))
+      const content = await fileBase64(file);
+      if (!currentDocument()) return;
+      if (
+        !(await switchDocument(() =>
+          call<Snapshot>('import', {
+            filename: file.name,
+            sourcePath: file.webkitRelativePath || file.name,
+            content,
+            contentEncoding: 'base64',
+            importMode,
+          }),
+        ))
+      )
         return;
-      setDiagnostics('import');
+      if (importMode === 'smart') setDiagnostics('import');
       setNotice('');
     } finally {
       starting.current = false;
@@ -2541,6 +2805,23 @@ export function useEditor({
     }
     return next;
   }
+  function imported(receipt: Snapshot) {
+    importReceipt.current = receipt;
+    const current = snapRef.current;
+    if (current && documentKey(current) === documentKey(receipt)) accept(current);
+  }
+  const fileEditor = { flush, newDocument: () => void startFromEmpty('new'), imported };
+  const editorFiles = useRef(fileEditor);
+  editorFiles.current = fileEditor;
+  useLayoutEffect(
+    () =>
+      fileSwitch?.bind(sessionId, tab.id, {
+        flush: () => editorFiles.current.flush(),
+        newDocument: () => editorFiles.current.newDocument(),
+        imported: (s) => editorFiles.current.imported(s),
+      }),
+    [fileSwitch, sessionId, tab.id],
+  );
   async function readSidebarDocument() {
     // A notification can be an echo of an earlier selection. Read the host's current file.
     const sequence = ++lastSidebarRead.current;
@@ -2784,9 +3065,6 @@ export function useEditor({
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 30000);
   }
-  async function copyText() {
-    await reviewExport('text');
-  }
   function fullscreen() {
     if (document.fullscreenElement) void document.exitFullscreen();
     else void editorElement.current?.requestFullscreen?.();
@@ -2817,11 +3095,28 @@ export function useEditor({
     errorDetails,
     exportFilename,
     setExportFilename,
+    exportCard,
+    chooseExportCard,
+    openExportFormats,
+    preserveOriginal,
+    setPreserveOriginal,
+    trackChanges,
+    setTrackChanges,
+    hasOriginalWord,
+    exportReceipt,
+    backToExportOptions: () => setExportReceipt(undefined),
+    exportSource,
+    setExportSource,
+    sourcePrompt,
+    locateExportFallback,
+    exportLocation,
+    setExportLocation,
     suggestions,
     expansion,
     setExpansion,
     setExpansionDefault,
     setDocumentProfile,
+    updateOriginalNumbering,
     profile,
     pageStyle,
     startFromEmpty,
@@ -2829,21 +3124,34 @@ export function useEditor({
     moveTo,
     moveDestinations,
     aiReviewCount,
+    creatingParentId,
+    structurePreview,
     review,
     activatePaperSuggestion,
     reviewRequest,
     enterReview,
-    reviewSummary,
+    reviewSummary: reviewSummary?.owner === fileKey ? reviewSummary : undefined,
     setReviewSummary,
+    canUndoReview:
+      !locked &&
+      !!snapshot?.undoAdoptionId &&
+      reviewSummary?.owner === fileKey &&
+      snapshot.undoAdoptionId === reviewSummary.historyIds.at(-1) &&
+      snapshot.token === reviewSummary?.token,
     async undoReview() {
       let current = snapRef.current;
-      if (reviewSummary?.token !== current?.token) return;
+      if (
+        !reviewSummary ||
+        !currentDocument(reviewSummary.token) ||
+        reviewSummary.owner !== documentKey(current)
+      )
+        return;
       for (const id of [...(reviewSummary?.historyIds ?? [])].reverse()) {
         if (!current || current.undoAdoptionId !== id) break;
-        await history(false, true, current.token);
+        await history(false, true, current.token, id.startsWith('structure:'));
         current = snapRef.current;
       }
-      setReviewSummary(undefined);
+      if (currentDocument()) setReviewSummary(undefined);
     },
     setReviewRequest,
     reviewDrafts,
@@ -2980,7 +3288,6 @@ export function useEditor({
     ai,
     add,
     remove,
-    download,
     importFile,
     selectDocument,
     createDocument,
@@ -2996,7 +3303,6 @@ export function useEditor({
     setInlineEdit,
     saveInline,
     saveAs,
-    copyText,
     fullscreen,
     center,
     cancelAi,
@@ -3024,6 +3330,7 @@ export function useEditor({
     setArabic,
     nodeStatus,
     nodeStatusKey: statuses,
+    originalTableText,
     stateProps,
     /* Typeset style. */
     uiStyle,

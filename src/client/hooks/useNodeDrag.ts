@@ -1,3 +1,4 @@
+import { isProjectedTarget } from '../structure-projection.ts';
 import { useLayoutEffect, useRef, type RefObject } from 'react';
 import { dropSlots, nearestDrop, type DropCard } from '../node-drop.ts';
 import { pastDragThreshold } from '../map-selection.ts';
@@ -35,6 +36,7 @@ export function useNodeDrag(c: EditorController, surface: RefObject<HTMLElement>
         !snap ||
         id === snap.root.id ||
         el.closest(controls) ||
+        isProjectedTarget(el, editor.structurePreview) ||
         editor.editing ||
         editor.inlineEdit ||
         editor.newHeading ||
@@ -105,7 +107,7 @@ export function useNodeDrag(c: EditorController, surface: RefObject<HTMLElement>
             : undefined;
         for (const el of port.querySelectorAll<HTMLElement>('.mw-node,.mw-block')) {
           const key = el.dataset.nodeId!;
-          if (!slots.has(key)) continue;
+          if (!slots.has(key) || isProjectedTarget(el, current.structurePreview)) continue;
           const row = positions?.get(key);
           const rect =
             row && plane
@@ -212,7 +214,22 @@ export function useNodeDrag(c: EditorController, surface: RefObject<HTMLElement>
           finish();
           if (inside && selected && !live.current.locked) {
             const move = selected.move;
-            void live.current.perform(() => live.current.dropNode(move, snap.token));
+            // Keep the dragged chapter above the neighbours it crosses after the
+            // host commits the move, including when the author drags it downward.
+            const section =
+              card?.dataset.depth === '1' && move.parentId === snap.root.id
+                ? card.closest<HTMLElement>('.mw-chapter-section')
+                : null;
+            section?.setAttribute('data-drop-flight', '');
+            void live.current
+              .perform(() => live.current.dropNode(move, snap.token))
+              .finally(() => {
+                if (section)
+                  setTimeout(
+                    () => section.removeAttribute('data-drop-flight'),
+                    styleTokens.motion.move * 2,
+                  );
+              });
           }
         },
         capture,

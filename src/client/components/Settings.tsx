@@ -250,8 +250,12 @@ export function Settings({ editor: c }: WithEditor) {
                 <option value="scroll">{c.t('wheelScroll')}</option>
               </select>
             </label>
-            <h3>{c.t('exportTitle')}</h3>
-            <ExportSettings editor={c} />
+            {!c.snapshot.originalNumbering && (
+              <>
+                <h3>{c.t('exportTitle')}</h3>
+                <ExportSettings editor={c} />
+              </>
+            )}
           </>
         )}
         {c.snapshot && (

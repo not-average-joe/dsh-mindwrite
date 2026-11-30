@@ -33,7 +33,7 @@ body:
     id: plugin_version
     attributes:
       label: 导图写作版本 / Mindwrite version
-      placeholder: "0.8.10"
+      placeholder: "0.8.12"
     validations:
       required: true
   - type: textarea

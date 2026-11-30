@@ -21,6 +21,7 @@ export function flip(
   first: Box,
   last: Box,
   units: number | { x: number; y: number } = styleTokens.zoom.actual,
+  duration: number = timing.duration,
 ) {
   if (!last.w || !last.h || reducedMotion()) return;
   const x = (first.x - last.x) / (typeof units === 'number' ? units : units.x),
@@ -30,7 +31,7 @@ export function flip(
   if (!x && !y && sx === 1 && sy === 1) return;
   return el.animate(
     [{ transform: `translate(${x}px, ${y}px) scale(${sx}, ${sy})` }, { transform: 'none' }],
-    timing,
+    { ...timing, duration },
   );
 }
 

@@ -15,7 +15,7 @@ export async function writeBinaryExclusive(
   target: FsTarget,
   bytes: Buffer,
   sandboxPolicy: SandboxExecutionPolicy,
-): Promise<void> {
+) {
   if (sandboxPolicy.mode === 'read-only') throw new MindError('READ_ONLY', READ_ONLY);
   const fresh = await ctx.fs.resolve(target.displayPath);
   const root = await ctx.fs.resolve(sandboxPolicy.workspaceRoot);
@@ -48,16 +48,35 @@ export async function writeBinaryExclusive(
     owned = descriptor;
     await handle.writeFile(bytes);
     await handle.sync();
+    const version = (await ctx.fs.stat(fresh))?.version;
+    const published = await ctx.fs.readBytes(fresh, undefined, bytes.length);
+    const after = await lstat(local);
+    if (
+      !version ||
+      after.dev !== owned.dev ||
+      after.ino !== owned.ino ||
+      !bytes.equals(published) ||
+      (await ctx.fs.stat(fresh))?.version !== version
+    )
+      throw new MindError('WRITE_UNVERIFIED', '导出文件写入后回读不一致，请重新导出。');
+    return version;
   } catch (error) {
     await handle?.close();
     handle = undefined;
     // Guard cleanup by both identity and DSH version; retain uncertain files.
     const now = await lstat(local).catch(() => undefined);
     const info = await ctx.fs.stat(fresh).catch(() => undefined);
+    // A second writer can also change the same inode. Only discard our own
+    // reservation or a verified prefix of the attempted write, under its version.
+    const observed =
+      owned && info && now?.dev === owned.dev && now?.ino === owned.ino
+        ? await ctx.fs.readBytes(fresh, undefined, bytes.length).catch(() => undefined)
+        : undefined;
     if (
       info &&
-      now &&
-      (owned ? now.dev === owned.dev && now.ino === owned.ino : info.version === reserved.version)
+      (owned
+        ? observed && bytes.subarray(0, observed.length).equals(observed)
+        : info.version === reserved.version)
     )
       await ctx.fs
         .deleteFile(fresh, { version: info.version }, undefined, sandboxPolicy)

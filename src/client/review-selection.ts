@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { conflictReason } from '../suggestions.ts';
+import { conflictReason, inspectStructure } from '../suggestions.ts';
 export { conflictReason } from '../suggestions.ts';
 import type { MindNode } from '../model.ts';
 import type { ReviewedBatch, ReviewedSuggestion } from '../suggestions.ts';
@@ -9,6 +9,7 @@ export interface ReviewItem {
   batch: ReviewedBatch;
   entry: ReviewedSuggestion;
   reason?: ReturnType<typeof conflictReason>;
+  adoptedRoot?: MindNode;
 }
 export interface ReviewPlace {
   item: ReviewItem;
@@ -22,15 +23,18 @@ export function reviewIndex(batches: ReviewedBatch[], rows: { node: MindNode }[]
   const byKey = new Map<string, ReviewItem>();
   const places = new Map<string, ReviewItem[]>();
   const multiple = new Set<string>();
-  const fields = { title: 0, body: 1, note: 2, children: 3 };
+  const fields = { title: 0, body: 1, note: 2, children: 3, structure: 4 };
   for (const batch of batches)
     for (const entry of batch.entries) {
       const key = JSON.stringify([batch.id, entry.id]);
+      const node = nodes.get(entry.id)?.node;
       const item: ReviewItem = {
         key,
         batch,
         entry,
-        reason: conflictReason(entry, nodes.get(entry.id)?.node),
+        ...(entry.field === 'structure'
+          ? inspectStructure(entry, node, rows[0]?.node)
+          : { reason: conflictReason(entry, node) }),
       };
       byKey.set(key, item);
       const field = JSON.stringify([entry.id, entry.field]);

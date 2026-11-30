@@ -1,4 +1,11 @@
-import type { LayoutNode, TreeLayout } from './layout.ts';
+import { styleTokens } from '../style-tokens.ts';
+import {
+  exitPort,
+  readArrangement,
+  type Arrangement,
+  type LayoutNode,
+  type TreeLayout,
+} from './layout.ts';
 import {
   fadeIn,
   flip,
@@ -20,10 +27,12 @@ interface Flight {
   animation: Animation;
 }
 interface Scene extends Camera {
+  arrangement: Arrangement;
   port: HTMLElement;
   tree: TreeLayout;
   left: number;
   top: number;
+  structure: boolean;
 }
 function box(row: LayoutNode, camera: Camera): Box {
   return {
@@ -92,15 +101,26 @@ export class MapMotion {
     offset: { x: number; y: number },
     zoom: number,
     reading = false,
+    structure = false,
+    viewport?: { left: number; top: number; width: number; height: number },
   ) {
+    // On a fold or arrangement change we already hold the controls' old bounds.
+    // Reading scrollLeft here would flush the freshly committed tree, then reading
+    // the controls below would flush it again after installing their parent FLIPs.
+    const cached = structure || this.scene?.structure || this.controls.size ? viewport : undefined;
+    const left = cached?.left ?? port.scrollLeft,
+      top = cached?.top ?? port.scrollTop;
+    const arrangement = readArrangement(port.parentElement?.dataset.arrangement);
     const next = {
+      arrangement,
       port,
       tree,
+      structure,
       zoom,
-      x: offset.x - port.scrollLeft,
-      y: offset.y - port.scrollTop,
-      left: port.scrollLeft,
-      top: port.scrollTop,
+      x: offset.x - left,
+      y: offset.y - top,
+      left,
+      top,
     };
     const old = this.scene;
     if (!old || old.port !== port || reducedMotion()) {
@@ -125,8 +145,8 @@ export class MapMotion {
     this.scene = next;
     if (!geometryChanged && !cameraChanged) return;
 
-    const width = port.clientWidth,
-      height = port.clientHeight;
+    const width = cached?.width ?? port.clientWidth,
+      height = cached?.height ?? port.clientHeight;
     const lastCamera = this.cameraFlight;
     const cameraProgress = remaining(lastCamera?.animation);
     const unit = { x: old.x, y: old.y, w: old.zoom, h: old.zoom };
@@ -168,7 +188,16 @@ export class MapMotion {
     this.scene = next;
     const run = (el: Element | null, first: Box, last: Box) => {
       if (!el) return;
-      const a = markFlight(el, flip(el, first, last, zoom));
+      const a = markFlight(
+        el,
+        flip(
+          el,
+          first,
+          last,
+          zoom,
+          structure || old.structure ? styleTokens.motion.badge : styleTokens.motion.move,
+        ),
+      );
       if (a) this.animations.add(a);
       return a;
     };
@@ -186,8 +215,16 @@ export class MapMotion {
     );
     for (const id of entering) {
       const el = nodes.get(id);
-      if (el) fadeIn(el);
+      if (el && !el.matches('.mw-structure-card')) fadeIn(el);
     }
+    if (entering.length) {
+      // Appending a leaf need not move any survivor. Its newly visible branch
+      // should still appear with the card, even when the whole chapter stays put.
+      const added = new Set(entering);
+      for (const edge of port.querySelectorAll<SVGPathElement>('.mw-connections path[data-to]'))
+        if (added.has(edge.dataset.to!)) fadeIn(edge);
+    }
+    const groupOffsets = new Map<Element, { x: number; y: number }>();
     for (const [id, group] of rows) {
       // Typically all siblings except the anchored one travel the exact same distance.
       // Give that translation to their chapter layer. Its exceptions have only the
@@ -213,18 +250,15 @@ export class MapMotion {
         const last = group[0].last;
         parentFlight = run(branch, { ...last, x: last.x + dx, y: last.y + dy }, last) || undefined;
       }
-      let reshaped = false;
+      if (branch) groupOffsets.set(branch, { x: dx, y: dy });
       for (const r of group) {
         const local = { ...r.first, x: r.first.x - dx, y: r.first.y - dy };
         let animation = parentFlight;
         if (!same(local, r.last)) {
-          reshaped = true;
           animation = run(nodes.get(r.id) ?? null, local, r.last) || parentFlight;
         }
         if (animation) this.flights.set(r.id, { ...r, animation });
       }
-      const lines = branch?.querySelector('.mw-branch-lines');
-      if (lines && reshaped) fadeIn(lines);
     }
     // A resized card changes its internal padding and button size relative to the
     // parent's inverse. Correct that local difference once, before the first paint.
@@ -243,16 +277,65 @@ export class MapMotion {
       const a = markFlight(el, flip(el, first, painted, units));
       if (a) this.animations.add(a);
     }
-    // Inter-chapter connectors can change shape or even orientation. Reveal their final paths.
-    if (
-      tree.nodes.some((row) => {
-        if (row.depth >= 2) return false;
-        const p = previous.get(row.node.id);
-        return !p || p.x !== row.x || p.y !== row.y || p.w !== row.w || p.h !== row.h;
-      })
-    ) {
-      const trunks = port.querySelector('.mw-trunks');
-      if (trunks) fadeIn(trunks);
+    // The branch layer already carries its local lines. In a reshaped branch
+    // and at the root, move only surviving visible edges whose endpoints differ.
+    // Scaling the path along its two axes keeps its ends on the moving cards
+    // without animating SVG geometry or reading layout on animation frames.
+    const nextRows = new Map(tree.nodes.map((row) => [row.node.id, row]));
+    const firstById = new Map([...rows.values()].flat().map((r) => [r.id, r.first]));
+    const startNode = (row: LayoutNode) => {
+      const r = firstById.get(row.node.id) ?? {
+        ...box(row, firstCamera),
+        x: firstCamera.x + row.x * firstCamera.zoom - panX,
+        y: firstCamera.y + row.y * firstCamera.zoom - panY,
+      };
+      return {
+        ...row,
+        x: (r.x - next.x) / zoom,
+        y: (r.y - next.y) / zoom,
+        w: r.w / zoom,
+        h: r.h / zoom,
+      };
+    };
+    for (const edge of port.querySelectorAll<SVGPathElement>('.mw-connections path[data-to]')) {
+      const id = edge.dataset.to!;
+      const row = nextRows.get(id),
+        oldRow = previous.get(id);
+      if (!row || !oldRow || row.parentId !== oldRow.parentId || !row.parentId) continue;
+      const parent = nextRows.get(row.parentId),
+        oldParent = previous.get(row.parentId);
+      if (
+        !parent ||
+        !oldParent ||
+        !crosses(box(oldRow, firstCamera), box(row, next), width, height)
+      )
+        continue;
+      const layer = edge.closest('[data-map-branch]');
+      const carried = layer && groupOffsets.get(layer);
+      const transform = edgeTransform(
+        startNode(oldParent),
+        startNode(oldRow),
+        old.arrangement,
+        parent,
+        row,
+        arrangement,
+        carried ? carried.x / zoom : 0,
+        carried ? carried.y / zoom : 0,
+      );
+      if (!transform) continue;
+      const duration =
+        structure || old.structure ? styleTokens.motion.badge : styleTokens.motion.move;
+      const route = edge.closest<SVGGraphicsElement>('[data-review-edge]') ?? edge;
+      route.style.transformBox = 'fill-box';
+      const a = markFlight(
+        route,
+        route.animate([{ transform }, { transform: 'none' }], {
+          duration,
+          easing: styleTokens.motion.easing,
+          fill: 'backwards',
+        }),
+      );
+      if (a) this.animations.add(a);
     }
   }
 }
@@ -264,4 +347,40 @@ function shifted(flight: Flight, endpoint: Box, left: number) {
     w: pos.w,
     h: pos.h,
   };
+}
+
+function entrance(row: LayoutNode, form: Arrangement) {
+  return form === 'down' && row.depth === 1
+    ? { x: row.x + row.w / 2, y: row.y }
+    : { x: row.x, y: row.y + row.h / 2 };
+}
+
+function edgeTransform(
+  oldParent: LayoutNode,
+  oldRow: LayoutNode,
+  oldForm: Arrangement,
+  parent: LayoutNode,
+  row: LayoutNode,
+  form: Arrangement,
+  carriedX: number,
+  carriedY: number,
+) {
+  const start = exitPort(parent, form),
+    end = entrance(row, form);
+  const priorStart = exitPort(oldParent, oldForm),
+    priorEnd = entrance(oldRow, oldForm);
+  function axis(a: number, b: number, from: number, to: number, carried: number) {
+    const identity = styleTokens.zoom.actual;
+    const scale = b === a ? identity : (to - from) / (b - a);
+    const offset = to - b + (identity - scale) * (b - Math.min(a, b)) - carried;
+    return { scale, offset };
+  }
+  const x = axis(start.x, end.x, priorStart.x, priorEnd.x, carriedX);
+  const y = axis(start.y, end.y, priorStart.y, priorEnd.y, carriedY);
+  if (
+    Math.abs(x.offset) + Math.abs(y.offset) + Math.abs(x.scale - 1) + Math.abs(y.scale - 1) <
+    0.001
+  )
+    return;
+  return `matrix(${x.scale},0,0,${y.scale},${x.offset},${y.offset})`;
 }

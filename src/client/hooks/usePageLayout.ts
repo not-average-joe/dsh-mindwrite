@@ -1,12 +1,12 @@
 import { printLayout, styleTokens } from '../../style-tokens.ts';
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { margins, type PageStyle } from '../../document-profile.ts';
 import { paragraphText } from '../../format.ts';
 import { paperRun } from '../paper-run.ts';
 import type { PreviewParagraph } from '../paper-projection.ts';
 
 /** Index once per long paragraph. Page probes never copy or re-scan the remaining manuscript. */
-function paragraphSlices(p: PreviewParagraph) {
+export function paragraphSlices(p: PreviewParagraph) {
   const offsets = [0];
   for (const char of paragraphText(p)) offsets.push(offsets[offsets.length - 1] + char.length);
   let offset = 0;
@@ -38,6 +38,13 @@ function paragraphSlices(p: PreviewParagraph) {
       spans,
       first: from === 0 && p.first,
       badge: from === 0 ? p.badge : undefined,
+      structure: p.structure && {
+        ...p.structure,
+        badge: from === 0 ? p.structure.badge : undefined,
+        previous: from === 0 ? p.structure.previous : undefined,
+        first: from === 0 && p.structure.first,
+        last: to >= offsets.length - 1 && p.structure.last,
+      },
       versions: from === 0 ? p.versions : undefined,
       indent: from === 0 && p.indent,
       outline: from === 0 ? p.outline : undefined,
@@ -55,12 +62,39 @@ export function usePageLayout(
 ) {
   const measurement = useRef<HTMLDivElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
+  // Repeated ordinary text with identical typography needs just one browser measurement.
+  // Review captions, versions and additions keep their own templates.
+  const plan = useMemo(() => {
+    const templates: PreviewParagraph[] = [];
+    if (!enabled) return { templates, indices: [] };
+    const known = new Map<string, number>();
+    const indices = paragraphs.map((p) => {
+      if (!p.review && !p.structure && !p.creating && !p.deleted && !p.badge && !p.versions) {
+        const key = JSON.stringify([
+          p.kind,
+          p.depth,
+          p.indent,
+          p.centered,
+          p.joinsNext,
+          p.numberPrefix,
+          p.bodyOffset,
+          p.spans,
+        ]);
+        const index = known.get(key);
+        if (index !== undefined) return index;
+        known.set(key, templates.length);
+      }
+      return templates.push(p) - 1;
+    });
+    return { templates, indices };
+  }, [enabled, paragraphs]);
   const [pages, setPages] = useState<PreviewParagraph[][]>([]);
   const [scale, setScale] = useState<number>(styleTokens.zoom.actual);
   useLayoutEffect(() => {
     const element = viewport.current;
     if (!element || !enabled) return;
-    const resize = () =>
+    // The initial observer delivery follows layout and uses the actual scrollport width.
+    const observer = new ResizeObserver(() => {
       setScale(
         Math.min(
           styleTokens.zoom.actual,
@@ -71,9 +105,8 @@ export function usePageLayout(
           ),
         ),
       );
-    const observer = new ResizeObserver(resize);
+    });
     observer.observe(element);
-    resize();
     return () => observer.disconnect();
   }, [enabled]);
   useLayoutEffect(() => {
@@ -83,7 +116,8 @@ export function usePageLayout(
     function paginate() {
       if (!holder || !alive) return;
       const templates = [...holder.children] as HTMLElement[];
-      const heights = templates.map((p) => p.getBoundingClientRect().height);
+      const measured = templates.map((p) => p.getBoundingClientRect().height);
+      const heights = plan.indices.map((i) => measured[i]);
       const capacity =
         ((printLayout.heightMm - margins[style].top - margins[style].bottom) *
           printLayout.pixelsPerInch) /
@@ -118,15 +152,23 @@ export function usePageLayout(
         }
         // A paragraph longer than a page is split at a measured text boundary.
         // Continuations have no repeated number or first-line indentation.
-        const probe = templates[index].cloneNode(true) as HTMLElement;
-        const caption = probe.querySelector('.mw-paper-caption');
+        const probe = templates[plan.indices[index]].cloneNode(true) as HTMLElement;
+        const caption = probe.querySelector('.mw-paper-caption, .mw-structure-paper-caption');
         const ink = probe.querySelector('.mw-paper-ink') ?? probe;
         holder!.append(probe);
         const measure = (candidate: PreviewParagraph) => {
           if (caption) {
-            if (candidate.badge || (candidate.versions?.length ?? 0) > 1) probe.prepend(caption);
+            if (
+              candidate.badge ||
+              candidate.structure?.badge ||
+              candidate.structure?.previous ||
+              (candidate.versions?.length ?? 0) > 1
+            )
+              probe.prepend(caption);
             else caption.remove();
           }
+          probe.toggleAttribute('data-group-start', !!candidate.structure?.first);
+          probe.toggleAttribute('data-group-end', !!candidate.structure?.last);
           ink.replaceChildren();
           probe.dataset.indent = String(candidate.indent);
           for (const span of candidate.spans) {
@@ -183,6 +225,6 @@ export function usePageLayout(
       document.fonts.removeEventListener('loadingdone', paginate);
       document.fonts.removeEventListener('loadingerror', paginate);
     };
-  }, [paragraphs, fontSize, enabled, style]);
-  return { measurement, viewport, pages, scale };
+  }, [paragraphs, plan, fontSize, enabled, style]);
+  return { measurement, viewport, pages, scale, templates: plan.templates };
 }

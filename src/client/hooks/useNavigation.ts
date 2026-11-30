@@ -55,6 +55,7 @@ interface SavedViewport {
   arrangement?: Arrangement;
   wheelMode?: WheelMode;
   anchor?: ReadingAnchor;
+  overviewChapters?: string[];
 }
 type Move = 'origin' | 'position' | 'anchor' | 'fit';
 interface ZoomPoint {
@@ -74,6 +75,8 @@ export function useNavigation(
   displayRoot: MindNode | undefined = snapshot?.root,
   nativeComposer = false,
   sessionId = '',
+  structurePreview = false,
+  locked = false,
 ) {
   const [hydratedDocument, setHydratedDocument] = useState<string>();
   const [view, setViewState] = useState<EditorView>('outline');
@@ -112,12 +115,13 @@ export function useNavigation(
   const [location, setLocation] = useState<{ id: string; onLocated: () => void }>();
   const [arrangement, setArrangementState] = useState<Arrangement>('right');
   const [wheelMode, setWheelMode] = useState<WheelMode>('zoom');
-  const [size, setSize] = useState({ width: 0, height: 0, fitHeight: 0 });
+  const [size, setSize] = useState({ width: 0, height: 0, fitHeight: 0, fitTop: 0 });
   const [editorWidth, setEditorWidth] = useState<number>(mapTokens.initialWidth),
     [editorHeight, setEditorHeight] = useState<number>(styleTokens.size.editorFallback);
   const [focusMode, setFocusMode] = useState<FocusMode>('auto');
   const [chapter, setChapter] = useState<string>();
   const [folds, setFolds] = useState(new Map<string, boolean>());
+  const [overview, setOverview] = useState(new Set<string>());
   const [bodyJump, setBodyJump] = useState<{ id: string }>();
   const focused = focusMode === 'chapter' && view !== 'preview';
   const currentChapter =
@@ -126,8 +130,9 @@ export function useNavigation(
       : snapshot?.root.children.find((n) => n.kind !== 'preamble')?.id;
   const focusChapter = focused ? currentChapter : undefined;
   const projected = useMemo(
-    () => displayRoot && projectTree(displayRoot, focusChapter, folds),
-    [displayRoot, focusChapter, folds],
+    () =>
+      displayRoot && projectTree(displayRoot, focusChapter, folds, source.structureMarks, overview),
+    [displayRoot, focusChapter, folds, source.structureMarks, overview],
   );
   const visible = useMemo(() => (projected ? flatten(projected, true) : []), [projected]);
   const counts = useMemo(
@@ -136,9 +141,14 @@ export function useNavigation(
   );
   const cardSource = useMemo(() => ({ ...source, foldCounts: counts }), [source, counts]);
   const dense = visible.length > mapTokens.denseAbove;
+  const viewportReady = hydratedDocument === documentKey(snapshot);
+  const needsMap = viewportReady && view === 'map';
   const extent = useMemo(
-    () => (projected ? layouts[arrangement](projected, editorWidth, dense, cardSource) : null),
-    [projected, arrangement, editorWidth, dense, cardSource],
+    () =>
+      needsMap && projected
+        ? layouts[arrangement](projected, editorWidth, dense, cardSource)
+        : null,
+    [needsMap, projected, arrangement, editorWidth, dense, cardSource],
   );
   const reading = useRef<{
     tree: NonNullable<typeof extent>;
@@ -148,6 +158,7 @@ export function useNavigation(
   }>();
   const saved = reading.current;
   const held =
+    !structurePreview &&
     view === 'map' &&
     saved?.owner === documentKey(snapshot) &&
     saved?.form === arrangement &&
@@ -160,7 +171,7 @@ export function useNavigation(
   );
   function keepReading() {
     const s = latest.current;
-    if (s.view === 'map' && s.layout && !reading.current)
+    if (!s.structurePreview && s.view === 'map' && s.layout && !reading.current)
       reading.current = {
         tree: s.layout,
         owner: documentKey(s.snapshot),
@@ -189,14 +200,36 @@ export function useNavigation(
   const zoomPoint = useRef<ZoomPoint>();
   const previewWidth = useRef(0);
   const previousMapSize = useRef<{ port: HTMLElement; width: number; height: number }>();
+  const mapScroll = useRef<Position>({ left: 0, top: 0 });
   const placed = useRef<{ port: HTMLElement; left: number; top: number }>();
   const motion = useRef(new MapMotion());
   const requested = useRef<{ id: string; controls: boolean }>();
   const [placement, place] = useReducer((n: number) => n + 1, 0);
+  const previousProjection = useRef<{
+    port: HTMLElement;
+    owner: string;
+    preview: boolean;
+    form: Arrangement;
+    centeredOn?: { width: number; height: number };
+    x: number;
+    y: number;
+  }>();
+  // New children can widen a previously centered manuscript. Keep the same
+  // centering reference while reviewing, so arriving cards do not force a
+  // synchronous browser layout to read and compensate the native scroll offset.
+  const lastProjection = previousProjection.current;
+  const centeredOn =
+    structurePreview &&
+    lastProjection &&
+    lastProjection.port === mapPort &&
+    lastProjection.owner === documentKey(snapshot) &&
+    lastProjection.form === arrangement
+      ? lastProjection.centeredOn
+      : (held ?? layout);
   // A viewport of travel at either edge lets a point near a small tree stay under the pointer.
   const offset = {
-    x: size.width + Math.max(0, (size.width - ((held ?? layout)?.width ?? 0) * zoom) / 2),
-    y: size.height + Math.max(0, (size.height - ((held ?? layout)?.height ?? 0) * zoom) / 2),
+    x: size.width + Math.max(0, (size.width - (centeredOn?.width ?? 0) * zoom) / 2),
+    y: size.height + Math.max(0, (size.height - (centeredOn?.height ?? 0) * zoom) / 2),
   };
   const minZoom = layout
     ? Math.min(
@@ -206,6 +239,9 @@ export function useNavigation(
     : styleTokens.zoom.mapMin;
   const state = {
     snapshot,
+    locked,
+    overview,
+    structurePreview,
     view,
     selection,
     zoom,
@@ -230,16 +266,27 @@ export function useNavigation(
     );
   function mapSlot(port: HTMLElement) {
     const frame = port.getBoundingClientRect();
+    const controls = floatingControlBounds();
+    const width = port.clientWidth,
+      portHeight = port.clientHeight;
     let top = 0,
-      bottom = port.clientHeight;
-    for (const box of floatingControlBounds()) {
-      if (box.bottom <= frame.top || box.top >= frame.top + port.clientHeight) continue;
-      if ((box.top + box.bottom) / 2 < frame.top + port.clientHeight / 2)
+      bottom = portHeight;
+    for (const box of controls) {
+      if (box.bottom <= frame.top || box.top >= frame.top + portHeight) continue;
+      if ((box.top + box.bottom) / 2 < frame.top + portHeight / 2)
         top = Math.max(top, box.bottom - frame.top);
       else bottom = Math.min(bottom, box.top - frame.top);
     }
-    return { top, height: Math.max(mapTokens.minExtent, bottom - top) };
+    return {
+      frame,
+      controls,
+      width,
+      portHeight,
+      top,
+      height: Math.max(mapTokens.minExtent, bottom - top),
+    };
   }
+  const mapViewport = useRef<{ geometry?: ReturnType<typeof mapSlot>; resized?: () => void }>({});
   function scroll(port: HTMLElement, position: Position) {
     if (port === outline.current) {
       // Ordinary scrolling ends at the last chapter. An explicit reading position can
@@ -256,18 +303,25 @@ export function useNavigation(
       motion.current.scrolled(port);
     port.scrollTo(position);
     placed.current = { port, left: port.scrollLeft, top: port.scrollTop };
+    if (port === board.current) mapScroll.current = placed.current;
+  }
+  function panToPreview(position: Position) {
+    const port = board.current,
+      s = latest.current;
+    if (!port || !s.layout) return;
+    scroll(port, position);
+    motion.current.place(port, s.layout, s.offset, s.zoom, false, true);
   }
   function savePosition() {
-    const s = latest.current,
-      port = element();
-    if (
-      !s.snapshot ||
-      documentId.current !== documentKey(s.snapshot) ||
-      pending.current ||
-      zoomPoint.current
-    )
-      return;
-    if (port)
+    persistViewport();
+  }
+  function persistViewport(rememberOverview = false) {
+    const s = latest.current;
+    if (!s.snapshot || documentId.current !== documentKey(s.snapshot)) return;
+    const placing = !!(pending.current || zoomPoint.current);
+    if (placing && !rememberOverview) return;
+    const port = element();
+    if (port && !placing)
       positions.current[s.view] = {
         left: port.scrollLeft - (s.view === 'map' ? port.clientWidth : 0),
         top: port.scrollTop - (s.view === 'map' ? port.clientHeight : 0),
@@ -287,6 +341,7 @@ export function useNavigation(
           arrangement: s.arrangement,
           wheelMode: s.wheelMode,
           anchor: anchor.current,
+          ...(s.overview.size && { overviewChapters: [...s.overview] }),
         } satisfies SavedViewport),
       );
     } catch {
@@ -398,13 +453,31 @@ export function useNavigation(
     if (chain[1]) setChapter(chain[1].id);
     setFolds((old) => {
       const closed = (includeTarget ? chain : chain.slice(0, -1)).filter(
-        (n) => old.get(n.id) ?? n.collapsed,
+        (n) => old.get(n.id) ?? (overview.has(n.id) || n.collapsed),
       );
       if (!closed.length) return old;
       const next = new Map(old);
       closed.forEach((n) => next.set(n.id, false));
       return next;
     });
+  }
+  function retainReviewedBranches(root: MindNode) {
+    // An adopted split can live under a saved, collapsed chapter. Keep the
+    // previously shown path open just as an explicit search reveal would.
+    const open = new Set(
+      visible
+        .filter(({ node }) => !node.collapsed && node.children.length)
+        .map(({ node }) => node.id),
+    );
+    const keep = flatten(root).filter(
+      ({ node }) => (node.collapsed || overview.has(node.id)) && open.has(node.id),
+    );
+    if (keep.length)
+      setFolds((old) => {
+        const next = new Map(old);
+        for (const { node } of keep) next.set(node.id, false);
+        return next;
+      });
   }
   function reveal(id: string, root = latest.current.snapshot?.root, includeTarget = false) {
     markReading(id);
@@ -667,6 +740,10 @@ export function useNavigation(
     });
     if (documentKey(latest.current.snapshot) !== owner) return;
     setBodyJump((old) => (old && ids.has(old.id) ? undefined : old));
+    setOverview((old) => {
+      if (![...old].some((id) => ids.has(id))) return old;
+      return new Set([...old].filter((id) => !ids.has(id)));
+    });
     setFolds((old) => {
       if (![...old.keys()].some((id) => ids.has(id))) return old;
       return new Map([...old].filter(([id]) => !ids.has(id)));
@@ -760,6 +837,28 @@ export function useNavigation(
         saved?.focusMode === 'chapter' || saved?.focusMode === 'all' ? saved.focusMode : 'auto',
       );
       setChapter(saved?.chapter);
+      // Only a first-open original manuscript gets an overview. Earlier viewports
+      // and files with explicit fold state retain the author's reading position.
+      const chapters = snapshot.root.children.filter(
+        (node) => node.children.length || node.body.trim(),
+      );
+      setOverview(
+        new Set(
+          saved
+            ? chapters
+                .filter(
+                  (node) =>
+                    Array.isArray(saved.overviewChapters) &&
+                    saved.overviewChapters.includes(node.id),
+                )
+                .map((node) => node.id)
+            : snapshot.originalNumbering &&
+                rows.length >= mapTokens.denseAbove &&
+                !rows.some(({ node }) => node.collapsed)
+              ? chapters.map((node) => node.id)
+              : [],
+        ),
+      );
       setFolds(new Map());
       setBodyJump(undefined);
       zoomPoint.current = undefined;
@@ -776,7 +875,9 @@ export function useNavigation(
       setFolds((old) => {
         if (!old.size) return old;
         // An undo or another editor can change the saved flag under a temporary reveal.
-        const kept = rows.filter(({ node }) => node.collapsed && old.has(node.id));
+        const kept = rows.filter(
+          ({ node }) => (node.collapsed || overview.has(node.id)) && old.has(node.id),
+        );
         return kept.length === old.size ? old : new Map(kept.map(({ node }) => [node.id, false]));
       });
       const old = currentSelection.current;
@@ -811,7 +912,6 @@ export function useNavigation(
     (!!displayRoot?.children.length ||
       !!snapshot.root.body.trim() ||
       !!cardSource.value(snapshot.root, 'body').trim());
-  const hasSelection = selection.length > 0;
   useLayoutEffect(() => {
     const port = mapPort;
     if (!port || port !== board.current) return;
@@ -819,26 +919,56 @@ export function useNavigation(
       pending.current = { view: 'map', move: moveForView('map') };
     }
     const resize = () => {
-      const width = port.clientWidth,
-        height = port.clientHeight,
-        fitHeight = mapSlot(port).height;
+      const slot = mapSlot(port);
+      const { width, portHeight: height, height: fitHeight, top: fitTop } = slot;
+      mapViewport.current.geometry = slot;
+      mapViewport.current.resized?.();
       setSize((old) =>
-        old.width === width && old.height === height && old.fitHeight === fitHeight
+        old.width === width &&
+        old.height === height &&
+        old.fitHeight === fitHeight &&
+        old.fitTop === fitTop
           ? old
-          : { width, height, fitHeight },
+          : { width, height, fitHeight, fitTop },
       );
     };
-    const observer = new ResizeObserver(resize);
+    const rememberScroll = () => {
+      mapScroll.current = { left: port.scrollLeft, top: port.scrollTop };
+    };
+    port.addEventListener('scroll', rememberScroll, { passive: true });
+    rememberScroll();
+    let afterMotion: ReturnType<typeof setTimeout>;
+    const observer = new ResizeObserver((entries) => {
+      clearTimeout(afterMotion);
+      // Dock transitions never move the camera. Reuse its previous safe area
+      // until the lock/arrival animation finishes. A real port resize still wins.
+      if (
+        (latest.current.locked || latest.current.structurePreview) &&
+        !entries.some(({ target }) => target === port)
+      ) {
+        afterMotion = setTimeout(resize, styleTokens.motion.group);
+      } else resize();
+    });
     observer.observe(port);
     for (const control of floatingControls()) observer.observe(control);
     resize();
-    return () => observer.disconnect();
-  }, [mapPort, hasSelection]);
+    return () => {
+      observer.disconnect();
+      clearTimeout(afterMotion);
+      mapViewport.current.geometry = undefined;
+      port.removeEventListener('scroll', rememberScroll);
+    };
+  }, [mapPort]);
   useLayoutEffect(() => {
     const point = zoomPoint.current,
       port = board.current;
-    if (port && size.width === port.clientWidth && size.height === port.clientHeight) {
-      const old = previousMapSize.current;
+    const old = previousMapSize.current;
+    if (
+      port &&
+      (old?.port !== port || old.width !== size.width || old.height !== size.height) &&
+      size.width === port.clientWidth &&
+      size.height === port.clientHeight
+    ) {
       if (
         !point &&
         !pending.current &&
@@ -859,7 +989,49 @@ export function useNavigation(
       });
       zoomPoint.current = undefined;
     }
-  }, [layout, view, zoom, size, hasContent, hydratedDocument, editorWidth]);
+  }, [layout, view, zoom, size.width, size.height, hasContent, hydratedDocument, editorWidth]);
+  // On leaving review the committed tree may need a different centering inset.
+  useLayoutEffect(() => {
+    const port = board.current;
+    if (!port) {
+      previousProjection.current = undefined;
+      return;
+    }
+    const owner = documentKey(snapshot);
+    const prev = previousProjection.current;
+    if (
+      prev?.port === port &&
+      prev.owner === owner &&
+      prev.preview !== structurePreview &&
+      !pending.current &&
+      !zoomPoint.current
+    ) {
+      if (prev.x !== offset.x || prev.y !== offset.y)
+        scroll(port, {
+          left: port.scrollLeft + offset.x - prev.x,
+          top: port.scrollTop + offset.y - prev.y,
+        });
+      if (structurePreview) reading.current = undefined;
+    }
+    previousProjection.current = {
+      port,
+      owner,
+      preview: structurePreview,
+      form: arrangement,
+      centeredOn: centeredOn ? { width: centeredOn.width, height: centeredOn.height } : undefined,
+      ...offset,
+    };
+  }, [
+    structurePreview,
+    offset.x,
+    offset.y,
+    mapPort,
+    arrangement,
+    centeredOn?.width,
+    centeredOn?.height,
+    snapshot?.id,
+    snapshot?.path,
+  ]);
   // A transient status footer can resize the board during a toolbar click and disappear
   // before ResizeObserver runs. Finish a pending placement against the settled DOM.
   useLayoutEffect(() => {
@@ -873,8 +1045,28 @@ export function useNavigation(
     const target = requested.current;
     requested.current = undefined;
     if (target) ensure(target.id, target.controls);
-    motion.current.place(port, layout, offset, zoom, !!held);
-  }, [placement, layout, offset.x, offset.y, zoom, view, size, hydratedDocument]);
+    motion.current.place(
+      port,
+      layout,
+      offset,
+      zoom,
+      !!held,
+      structurePreview,
+      size.width && size.height
+        ? { ...mapScroll.current, width: size.width, height: size.height }
+        : undefined,
+    );
+  }, [
+    placement,
+    layout,
+    offset.x,
+    offset.y,
+    zoom,
+    view,
+    size.width,
+    size.height,
+    hydratedDocument,
+  ]);
   useEffect(() => () => motion.current.reset(), []);
   useEffect(() => {
     savePosition();
@@ -890,6 +1082,11 @@ export function useNavigation(
     wheelMode,
   ]);
   useEffect(() => {
+    // An explicit fold must survive closing the tab even if its initial map
+    // placement has not completed. Keep the last saved scroll offsets then.
+    if (viewportReady && snapshot?.originalNumbering) persistViewport(true);
+  }, [overview, viewportReady]);
+  useEffect(() => {
     window.addEventListener('beforeunload', savePosition);
     return () => {
       savePosition();
@@ -898,6 +1095,7 @@ export function useNavigation(
   }, []);
   return {
     view,
+    viewportReady,
     readable,
     hasContent,
     hideLabels: zoom < mapTokens.hideLabelsBelow,
@@ -926,7 +1124,11 @@ export function useNavigation(
     rememberDeletion,
     selectionBeforeDeletion,
     reveal,
+    retainReviewedBranches,
     ensure: requestEnsure,
+    panToPreview,
+    mapViewport,
+    mapScroll,
     keepReading,
     resumeLayout,
     layout,

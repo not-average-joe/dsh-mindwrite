@@ -1,6 +1,6 @@
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
 import type JSZip from 'jszip';
-import { chinese } from './numbering.ts';
+import { chinese, isWordAlphabet, wordAlphabet } from './numbering.ts';
 import type { NativeList } from './import-numbering.ts';
 
 const NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
@@ -47,47 +47,12 @@ function readLevel(element: XmlElement): Level {
       : {}),
   };
 }
-function formatted(number: number, format: string): string | undefined {
+function formatted(number: number, format: string, original: boolean): string | undefined {
   if (!Number.isSafeInteger(number) || number < 0 || number > 999_999_999_999) return;
   if (format === 'decimal') return String(number);
   if (supportedFormat.test(format) && /chinese|ideograph/i.test(format)) return chinese(number);
   if (format === 'decimalZero') return String(number).padStart(2, '0');
-  if (/Letter$/.test(format)) {
-    let text = '',
-      n = number;
-    while (n > 0) {
-      n--;
-      text = String.fromCharCode(65 + (n % 26)) + text;
-      n = Math.floor(n / 26);
-    }
-    return format === 'lowerLetter' ? text.toLowerCase() : text;
-  }
-  if (/Roman$/.test(format)) {
-    if (number > 3999) return;
-    let text = '',
-      n = number;
-    for (const [count, symbol] of [
-      [1000, 'M'],
-      [900, 'CM'],
-      [500, 'D'],
-      [400, 'CD'],
-      [100, 'C'],
-      [90, 'XC'],
-      [50, 'L'],
-      [40, 'XL'],
-      [10, 'X'],
-      [9, 'IX'],
-      [5, 'V'],
-      [4, 'IV'],
-      [1, 'I'],
-    ] as const) {
-      while (n >= count) {
-        text += symbol;
-        n -= count;
-      }
-    }
-    return format === 'lowerRoman' ? text.toLowerCase() : text;
-  }
+  if (isWordAlphabet(format)) return wordAlphabet(number, format, original);
 }
 
 const supportedFormat = /^(?:chineseCounting(?:Thousand)?|ideographTraditional|decimal(?:Zero)?)$/u;
@@ -104,6 +69,7 @@ function listMarker(
   levels: Map<number, Level> | undefined,
   counters: Map<number, number>,
   restarted: boolean,
+  original: boolean,
 ): ListMarker {
   const level = levels?.get(index);
   const missing = { fallback: '', reason: 'missing-definition' } as const;
@@ -114,7 +80,7 @@ function listMarker(
     const referenced = levels.get(depth);
     if (!referenced) return missing;
     const restart = referenced.restart ?? depth;
-    const value = formatted(counters.get(depth) ?? referenced.start, referenced.format);
+    const value = formatted(counters.get(depth) ?? referenced.start, referenced.format, original);
     if (
       value === undefined ||
       depth > index ||
@@ -126,12 +92,18 @@ function listMarker(
     parts[i] = value;
   }
   const label = parts.join('');
+  const wordStyle: NativeList['wordStyle'] =
+    original &&
+    (isWordAlphabet(level.format) || (level.format === 'decimalZero' && level.start >= 10)) &&
+    parts.length === 3 &&
+    level.text.includes('%' + (index + 1))
+      ? { format: level.format, before: parts[0], after: parts[2] }
+      : undefined;
   if (
     !Number.isInteger(index) ||
     index < 0 ||
     index > 8 ||
-    !supportedFormat.test(level.format) ||
-    !supportedLabel.test(label) ||
+    (!wordStyle && (!supportedFormat.test(level.format) || !supportedLabel.test(label))) ||
     !level.text.includes('%' + (index + 1))
   )
     return { fallback: label, reason: 'unsupported-pattern' };
@@ -142,6 +114,7 @@ function listMarker(
   return {
     nativeList: {
       numId,
+      ...(wordStyle && { wordStyle }),
       level: index,
       label,
       ordinal: counters.get(index)!,
@@ -160,6 +133,7 @@ export async function materializeWordLists(
   zip: JSZip,
   documentXml: string,
   styles: Map<string, Element>,
+  original = false,
 ) {
   const numberingXml = await zip.file('word/numbering.xml')?.async('string');
   const abstracts = new Map<string, ListDefinition>(),
@@ -257,7 +231,10 @@ export async function materializeWordLists(
       if (deeper > levelIndex && levelIndex < trigger) counters.delete(deeper);
     }
     const marker = `__MW_LIST_${nonce}_${index}__`;
-    markers.set(marker, listMarker(numId, levelIndex, definition?.levels, counters, restarted));
+    markers.set(
+      marker,
+      listMarker(numId, levelIndex, definition?.levels, counters, restarted, original),
+    );
     const run = document.createElementNS(NS, 'w:r'),
       text = document.createElementNS(NS, 'w:t');
     text.appendChild(document.createTextNode(marker));

@@ -1,48 +1,22 @@
 import React from 'react';
 import { healthMessage } from '../../health.ts';
 import { ActionButton, type WithEditor } from './toolbar.tsx';
+import { ExportFormats } from './ExportFormats.tsx';
 import { Icon } from './Icon.tsx';
 export function ExportReview({ editor: c }: WithEditor) {
-  if (c.drawer === 'export-formats')
-    return (
-      <aside className="mw-drawer mw-export-formats" aria-label={c.t('export')}>
-        <div className="mw-drawer-heading">
-          <strong>{c.t('chooseFormat')}</strong>
-          <button aria-label={c.t('close')} onClick={() => c.openDrawer(null)}>
-            <Icon name="close" />
-          </button>
-        </div>
-        <div className="mw-drawer-content">
-          <label>
-            {c.t('filename')}
-            <input
-              aria-label={c.t('filename')}
-              value={c.exportFilename}
-              onChange={(e) => c.setExportFilename(e.target.value)}
-            />
-          </label>
-          <p className="mw-muted">{c.t('notesExportHint')}</p>
-          <div className="mw-drawer-actions">
-            <ActionButton
-              editor={c}
-              label="downloadWord"
-              className="mw-primary"
-              disabled={!c.exportFilename.trim()}
-              action={() => c.download('docx')}
-            />
-            <ActionButton
-              editor={c}
-              label="downloadMd"
-              disabled={!c.exportFilename.trim()}
-              action={() => c.download('md')}
-            />
-            <ActionButton editor={c} label="copy" action={c.copyText} />
-          </div>
-        </div>
-      </aside>
-    );
+  if (c.drawer === 'export-formats') return <ExportFormats editor={c} />;
   const review = c.exportReview;
   if (c.drawer !== 'export' || !review) return null;
+  const word = review.format === 'docx' || review.format === 'pdf';
+  const formats = { docx: 'Word', pdf: 'PDF', md: 'Markdown', text: c.t('copyPlainText') };
+  const target = [formats[review.format]];
+  if (word) {
+    target.push(
+      c.t(c.hasOriginalWord && c.preserveOriginal ? 'preserveOriginal' : 'usePluginLayout'),
+    );
+    if (review.format === 'docx' && c.hasOriginalWord && c.preserveOriginal && c.trackChanges)
+      target.push(c.t('trackWordChanges'));
+  }
   function complete(id: string) {
     c.setView('map');
     c.focusNode(id);
@@ -57,6 +31,7 @@ export function ExportReview({ editor: c }: WithEditor) {
         </button>
       </div>
       <div className="mw-drawer-content">
+        <p className="mw-export-target">{target.join(' · ')}</p>
         {review.pendingCount > 0 && (
           <p className="mw-export-pending" role="status">
             <Icon name="warning" />

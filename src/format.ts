@@ -49,7 +49,10 @@ export function documentParagraphs(
   sectionHeadings = false,
 ): DocumentParagraph[] {
   const nodes = new Map(flatten(root).map(({ node }) => [node.id, node]));
-  const checks = referencesByNode(root);
+  const checks = referencesByNode(
+    root,
+    typeof numbering === 'object' && !!numbering.originalNumbering,
+  );
   return compose(root, numbering).flatMap((section) =>
     sectionParagraphs(
       nodes.get(section.id)!,
@@ -62,9 +65,9 @@ export function documentParagraphs(
   );
 }
 
-export function referencesByNode(root: MindNode) {
+export function referencesByNode(root: MindNode, preserveOriginal = false) {
   const groups = new Map<string, ReferenceCheck[]>();
-  for (const check of checkReferences(root)) {
+  for (const check of checkReferences(root, preserveOriginal)) {
     const group = groups.get(check.sourceId) ?? [];
     group.push(check);
     groups.set(check.sourceId, group);

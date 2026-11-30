@@ -6,6 +6,7 @@ import { breakpoints, mapTokens as map, styleTokens } from '../style-tokens.ts';
 import type { Arrangement } from './layout.ts';
 
 export interface MapCardSource {
+  structureMarks?: ReadonlyMap<string, import('./structure-projection.ts').StructureMark>;
   foldCounts?: ReadonlyMap<string, import('./folding.ts').FoldCounts>;
   value: (node: MindNode, field: 'title' | 'body') => string;
   numbers: ReadonlyMap<string, NumberedTitle>;
@@ -29,9 +30,10 @@ export function nodeTitleParts(
   legacy = false,
 ) {
   const sourcePrefix = legacy ? '' : (heading?.sourcePrefix ?? '');
-  const matches = heading?.importPrefix
-    ? matchesImportPrefix(raw, sourcePrefix)
-    : raw.startsWith(sourcePrefix);
+  const matches =
+    heading?.importPrefix && !heading.original
+      ? matchesImportPrefix(raw, sourcePrefix)
+      : raw.startsWith(sourcePrefix);
   const editable = matches ? raw.slice(sourcePrefix.length) : raw;
   return { editable, text: raw === node.title ? (heading?.title ?? raw) : editable };
 }
@@ -114,9 +116,16 @@ export function describeMapCard(
   const titleWidth = Math.max(map.minExtent, available - countWidth);
   const heading = source.numbers.get(node.id);
   const prefix = heading?.prefix.trim() ?? '';
+  const { hairline, numberMapPad, numberSectionPad } = styleTokens.detail;
+  const numberInsetX = depth === 1 ? numberMapPad + hairline : depth === 2 ? numberSectionPad : 0;
+  // The chapter chip has a hairline of padding and a border on each block edge.
+  const numberInsetY = depth === 1 ? 2 * hairline : 0;
   const numberWidth =
     prefix && !tight
-      ? Math.min(titleWidth * card.prefixShare, textWidth(prefix, aux.size, titleWidth)) + card.gap
+      ? Math.min(
+          titleWidth * card.prefixShare,
+          textWidth(prefix, aux.size, titleWidth) + 2 * numberInsetX,
+        ) + card.gap
       : 0;
   const title = nodeTitleParts(node, source.value(node, 'title'), heading, source.legacy).text;
   const titleRoom = Math.max(map.minExtent, titleWidth - numberWidth);
@@ -139,13 +148,18 @@ export function describeMapCard(
       ? card.maxLines
       : card.minLines
     : 0;
-  const titleHeight = titleLines * font.line + (prefix && tight ? aux.line : 0);
-  let height = titleHeight;
+  const titleHeight = titleLines * font.line;
+  const numberHeight = prefix ? aux.line + 2 * numberInsetY : 0;
+  let height = tight ? titleHeight + numberHeight : Math.max(titleHeight, numberHeight);
   if (flow === 'column' && count) height += aux.line + card.gap + (capsule ? 2 * card.border : 0);
   if (flow !== 'column' && capsule) height = Math.max(height, aux.line + 2 * card.border);
   if (flow !== 'inline' && excerptLines) height += excerptLines * aux.line + card.gap;
   const status = source.statuses?.get(node.id);
-  if (!down && status && status !== 'processing') height += aux.line + card.gap;
+  const review = source.structureMarks?.get(node.id);
+  // The applied badge occupies the same slot as an addition in review. A batch
+  // of four cards can become solid without growing and shifting the last three.
+  if (!down && ((status && status !== 'processing') || review?.kind === 'add'))
+    height += aux.line + card.gap;
   // Folding can display the selection count later. Its appearance must never move a card.
   if (node.collapsed && (children.length || own)) height += aux.line + card.gap;
   if (node.collapsed && source.foldCounts?.get(node.id)?.pending) height += aux.line + card.gap;
@@ -155,6 +169,24 @@ export function describeMapCard(
       ? card.denseMinHeight
       : card.minHeight;
   height = Math.max(minHeight, height + 2 * (padY + card.border));
+  if (review?.kind === 'origin') height = font.line + 2 * (card.tightY + card.border);
+  else if (review && review.kind !== 'renumber') {
+    // The label shares the title line. Inline comparisons each get one readable line,
+    // including in dense mode where ordinary text-only cards may be a single row.
+    const comparison = ['split', 'merge', 'edit'].includes(review.kind);
+    const bodyLines = comparison
+      ? Number(!!review.before?.body) + Number(!!review.after?.body)
+      : own
+        ? card.minLines
+        : 0;
+    const lines = bodyLines + Number(!!review.oldNumber && review.kind === 'move');
+    // Stacked layouts put every child below its parent's face. The compact
+    // comparison uses the existing padding for the before/after lines.
+    const stacked = down && comparison;
+    const padding = stacked ? card.tightY : padY;
+    const leading = stacked ? aux.line : aux.line + card.gap;
+    height = Math.max(height, font.line + lines * leading + 2 * (padding + card.border));
+  }
   return { hasBody: !!own, excerpt, count, flow, titleLines, excerptLines, height };
 }
 

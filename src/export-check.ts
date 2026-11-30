@@ -52,6 +52,8 @@ export function exportCheck(
         title: titles.get(issue.nodeId)!,
         reason: issue.message,
       })),
-    unresolved: checkReferences(root).filter((reference) => reference.status !== 'resolved'),
+    unresolved: checkReferences(root, !!profile.originalNumbering).filter(
+      (reference) => reference.status !== 'resolved',
+    ),
   };
 }

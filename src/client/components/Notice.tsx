@@ -1,33 +1,41 @@
-import React, { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import React, { useEffect, useRef, useState, type ReactNode } from 'react';
 import { styleTokens } from '../../style-tokens.ts';
 import { composing } from '../keyboard.ts';
 import { Icon, type IconName } from './Icon.tsx';
 
 /** Keep the messages above the visible dock, including when its buttons wrap or it expands. */
-export function NoticeRegion({ children, hasDock }: { children: ReactNode; hasDock: boolean }) {
+export function NoticeRegion({
+  children,
+  hasDock,
+  outline,
+}: {
+  children: ReactNode;
+  hasDock: boolean;
+  outline: boolean;
+}) {
   const ref = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
+  useEffect(() => {
     const region = ref.current;
     const app = region?.parentElement;
     if (!region || !app) return;
     const dock = hasDock && app.querySelector<HTMLElement>(':scope > .mw-writing-dock');
-    if (!dock) {
-      app.style.removeProperty('--mw-dock-offset');
-      return;
-    }
-    const update = () => {
-      const offset = app.getBoundingClientRect().bottom - dock.getBoundingClientRect().top;
-      app.style.setProperty('--mw-dock-offset', offset + 'px');
-    };
-    update();
-    const observer = new ResizeObserver(update);
-    observer.observe(dock);
-    observer.observe(app);
+    if (!dock) return;
+    const chapterBand = outline && app.querySelector<HTMLElement>('.mw-new-chapter-band');
+    // Only these two overlays use the clearance. Writing it to the editor root
+    // invalidates inherited styles on every node during the next map measurement.
+    const observer = new ResizeObserver(([entry]) => {
+      const offset =
+        entry.borderBoxSize[0].blockSize + parseFloat(getComputedStyle(dock).marginBottom);
+      region.style.setProperty('--mw-dock-offset', offset + 'px');
+      if (chapterBand) chapterBand.style.setProperty('--mw-dock-offset', offset + 'px');
+    });
+    observer.observe(dock, { box: 'border-box' });
     return () => {
       observer.disconnect();
-      app.style.removeProperty('--mw-dock-offset');
+      region.style.removeProperty('--mw-dock-offset');
+      if (chapterBand) chapterBand.style.removeProperty('--mw-dock-offset');
     };
-  }, [hasDock]);
+  }, [hasDock, outline]);
   return (
     <div className="mw-notice-stack" ref={ref}>
       {children}

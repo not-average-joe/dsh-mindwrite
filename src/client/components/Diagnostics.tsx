@@ -101,7 +101,11 @@ export function Diagnostics({ editor: c }: WithEditor) {
       .t('importCounts')
       .replace('{levels}', String(summary.levels))
       .replace('{paragraphs}', String(summary.paragraphs));
-  const schemeText = (
+  const schemeText = c.snapshot?.originalNumbering ? (
+    <p>
+      <strong>{c.t('importOriginal')}</strong> · {c.t('originalGenericGuide')}
+    </p>
+  ) : (
     <>
       {detection && (
         <p>
@@ -144,7 +148,7 @@ export function Diagnostics({ editor: c }: WithEditor) {
   );
   const actions = (
     <>
-      {c.scheme !== 'none' && (
+      {!c.snapshot?.originalNumbering && c.scheme !== 'none' && (
         <button
           disabled={c.locked || c.busy}
           onClick={() =>
@@ -275,7 +279,8 @@ export function Diagnostics({ editor: c }: WithEditor) {
                 ))}
               </ul>
             ) : (
-              !warnings.length && <p>{c.t('noImportIssues')}</p>
+              !warnings.length &&
+              !c.snapshot?.originalNumbering?.irregular && <p>{c.t('noImportIssues')}</p>
             )}
             {report.nativeListItems !== undefined && (
               <p>
@@ -333,7 +338,7 @@ export function Diagnostics({ editor: c }: WithEditor) {
                 </ul>
               </>
             )}
-            <p>{c.t('renumberHint')}</p>
+            {!c.snapshot?.originalNumbering && <p>{c.t('renumberHint')}</p>}
             {c.autoTitleIds.length > 0 && (
               <div>
                 <p>{c.targetLine('autoTitleTargets', c.autoTitleIds)}</p>
@@ -348,7 +353,7 @@ export function Diagnostics({ editor: c }: WithEditor) {
           </>
         ) : (
           <>
-            <p>{c.t('referenceHint')}</p>
+            <p>{c.t(c.snapshot?.originalNumbering ? 'originalReferenceHint' : 'referenceHint')}</p>
             {c.references.length ? (
               <ul className="mw-reference-list">
                 {c.references.map((row, i) => (
@@ -363,10 +368,21 @@ export function Diagnostics({ editor: c }: WithEditor) {
                       </span>
                     </button>
                     <strong>
-                      {row.reference.text} → {row.current} → {row.targetTitles.join('；') || '—'}
+                      {c.snapshot?.originalNumbering ? (
+                        row.reference.text
+                      ) : (
+                        <>
+                          {row.reference.text} → {row.current} →{' '}
+                          {row.targetTitles.join('；') || '—'}
+                        </>
+                      )}
                     </strong>
-                    <span>{c.t(statusLabels[row.status])}</span>
-                    {row.status !== 'resolved' && <ConfirmReference editor={c} row={row} />}
+                    {!c.snapshot?.originalNumbering && (
+                      <>
+                        <span>{c.t(statusLabels[row.status])}</span>
+                        {row.status !== 'resolved' && <ConfirmReference editor={c} row={row} />}
+                      </>
+                    )}
                   </li>
                 ))}
               </ul>

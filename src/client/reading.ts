@@ -60,24 +60,29 @@ export function paragraphAnchor(port: HTMLElement, paragraph: HTMLElement): Read
 export function firstArticle(port: HTMLElement, view: ReadingView): ReadingAnchor | undefined {
   const area = port.getBoundingClientRect();
   if (view === 'preview') {
-    const paragraphs = port.querySelectorAll<HTMLElement>('article p[data-node-id]');
-    let lo = 0,
-      hi = paragraphs.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (paragraphs[mid].getBoundingClientRect().bottom <= area.top + 1) lo = mid + 1;
-      else hi = mid;
-    }
+    // Search the fixed page boxes before their paragraphs so a scroll does not
+    // force text layout in distant content-visibility:auto pages.
+    const pages = port.getElementsByTagName?.('article');
+    const paginated = pages?.[0]?.classList.contains('mw-paper');
+    const sections: HTMLElement[] = [];
+    if (paginated) {
+      for (let i = firstBelow(pages, area.top + 1); i < pages.length; i++) {
+        if (pages[i].getBoundingClientRect().top >= area.bottom) break;
+        sections.push(pages[i]);
+      }
+    } else sections.push(port);
     let first: HTMLElement | undefined;
-    for (let i = lo; i < paragraphs.length; i++) {
-      const p = paragraphs[i],
-        rect = p.getBoundingClientRect();
-      if (rect.top >= area.bottom) break;
-      if (!intersects(rect, area)) continue;
-      first ??= p;
-      if (p.dataset.readingBody) {
-        first = p;
-        break;
+    for (const section of sections) {
+      const paragraphs = section.querySelectorAll<HTMLElement>(
+        paginated ? 'p[data-node-id]' : 'article p[data-node-id]',
+      );
+      for (let i = firstBelow(paragraphs, area.top + 1); i < paragraphs.length; i++) {
+        const p = paragraphs[i],
+          rect = p.getBoundingClientRect();
+        if (rect.top >= area.bottom) break;
+        if (!intersects(rect, area)) continue;
+        first ??= p;
+        if (p.dataset.readingBody) return paragraphAnchor(port, p);
       }
     }
     if (!first) return;
@@ -104,8 +109,50 @@ export function firstArticle(port: HTMLElement, view: ReadingView): ReadingAncho
   return { id: found.id, paragraph: 0, line: 0 };
 }
 
+function firstBelow(elements: ArrayLike<Element>, y: number, lo = 0) {
+  let hi = elements.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (elements[mid].getBoundingClientRect().bottom <= y) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Sticky chapter headers can move independently of the document flow. Search
+ * ordinary rows and paragraphs separately: their vertical bounds are ordered
+ * within each stream, even when a row contains a whole group of paragraphs. */
+function visibleOutlineNodes(port: HTMLElement, area: DOMRect) {
+  const chapters = port.getElementsByClassName?.('mw-chapter-section');
+  if (!chapters?.length) return;
+  const nodes: HTMLElement[] = [];
+  function visibleIn(list: NodeListOf<HTMLElement>, start = 0) {
+    for (let i = firstBelow(list, area.top + 1, start); i < list.length; i++) {
+      if (list[i].getBoundingClientRect().top >= area.bottom) break;
+      nodes.push(list[i]);
+    }
+  }
+  const root = port.querySelector<HTMLElement>(':scope > .mw-block');
+  if (root && intersects(root.getBoundingClientRect(), area)) {
+    nodes.push(root);
+    visibleIn(root.querySelectorAll('.mw-paragraphs p[data-node-id]'));
+  }
+  for (let i = firstBelow(chapters, area.top + 1); i < chapters.length; i++) {
+    const section = chapters[i];
+    if (section.getBoundingClientRect().top >= area.bottom) break;
+    const rows = section.querySelectorAll<HTMLElement>('[data-node-id][data-depth]');
+    const header = rows[0]?.dataset.depth === '1';
+    if (header) nodes.push(rows[0]);
+    visibleIn(rows, header ? 1 : 0);
+    visibleIn(section.querySelectorAll('.mw-paragraphs p[data-node-id]'));
+  }
+  return nodes;
+}
+
 function firstOutlineOrMapNode(port: HTMLElement, view: ReadingView, selector: string) {
   const area = port.getBoundingClientRect();
+  const chapters = new Map<Element, DOMRect>();
+  const flying = view === 'outline' && port.querySelector?.('[data-flip]');
   let first:
     | {
         id: string;
@@ -116,15 +163,25 @@ function firstOutlineOrMapNode(port: HTMLElement, view: ReadingView, selector: s
         visibleTop: number;
       }
     | undefined;
-  for (const node of port.querySelectorAll<HTMLElement>(selector)) {
+  const candidates = view === 'outline' && !flying ? visibleOutlineNodes(port, area) : undefined;
+  for (const node of candidates ?? port.querySelectorAll<HTMLElement>(selector)) {
+    const section = view === 'outline' ? node.closest?.('.mw-chapter-section') : undefined;
+    let chapter: DOMRect | undefined;
+    if (section) {
+      chapter = chapters.get(section);
+      if (!chapter) {
+        chapter = section.getBoundingClientRect();
+        chapters.set(section, chapter);
+      }
+      if (!flying && !intersects(chapter, area)) continue;
+    }
     const rect = node.getBoundingClientRect();
     if (!intersects(rect, area) || node.closest?.('[aria-hidden="true"], [inert]')) continue;
     let visibleTop = area.top;
     let body = !!node.dataset.readingBody;
     if (view === 'outline') {
-      const section = node.closest?.('.mw-chapter-section');
       const header = section?.firstElementChild as HTMLElement | null | undefined;
-      if (section && header && section.getBoundingClientRect().top < area.top) {
+      if (chapter && header && chapter.top < area.top) {
         if (node === header) body = false;
         else visibleTop = Math.max(visibleTop, header.getBoundingClientRect().bottom);
       }
@@ -241,6 +298,10 @@ export function articlePosition(
   node ??= [...port.querySelectorAll<HTMLElement>(selector)].find(
     (n) => n.dataset.nodeId === anchor.id,
   );
+  if (!node && view === 'outline')
+    node = [...port.querySelectorAll<HTMLElement>('[data-review-node-id]')].find(
+      (n) => n.dataset.reviewNodeId === anchor.id,
+    );
   if (!node) return;
   if (view === 'outline' && showChapterStart) {
     const section = node.closest('.mw-chapter-section')?.getBoundingClientRect();

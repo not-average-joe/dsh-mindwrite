@@ -1,3 +1,9 @@
+import { CreatingChildren } from './CreatingChildren.tsx';
+import { MoveDestination } from './MoveDestination.tsx';
+import { structureReadingLines } from '../structure-reading.ts';
+import { paperRun } from '../paper-run.ts';
+import type { PaperSpan } from '../paper-projection.ts';
+import type { StructureMark, StructureProjection } from '../structure-projection.ts';
 import { useNodeDrag } from '../hooks/useNodeDrag.ts';
 import { scopeMark, scopeNodeCaption } from '../scope-presentation.ts';
 import { NodeScopeCaption } from './NodeScopeCaption.tsx';
@@ -132,6 +138,9 @@ function OutlineRow({ editor: c, node, depth }: WithEditor & { node: MindNode; d
                   {label}
                 </span>
                 <span>{p.text}</span>
+                {c.originalTableText(node, p.text) && (
+                  <small className="mw-original-table-hint">{c.t('originalTable')}</small>
+                )}
                 {partMark === 'anchor' && (
                   <span className="mw-paragraph-check" aria-hidden="true">
                     <Icon name="check" />
@@ -252,18 +261,105 @@ function OutlineRow({ editor: c, node, depth }: WithEditor & { node: MindNode; d
     );
   return row;
 }
-function OutlineBranch({ editor: c, node, depth }: WithEditor & { node: MindNode; depth: number }) {
+function ReviewRow({
+  editor: c,
+  node,
+  depth,
+  mark,
+  preview,
+}: WithEditor & {
+  node: MindNode;
+  depth: number;
+  mark: StructureMark;
+  preview: StructureProjection;
+}) {
+  const { title, number, previous, body, summary, badge } = React.useMemo(
+    () => structureReadingLines(node, mark, preview, c.numbers, c.language),
+    [node, mark, preview, c.numbers, c.language],
+  );
+  const ink = (runs: PaperSpan[]) =>
+    runs.map((span, i) => {
+      const { tag, attrs } = paperRun(span);
+      return tag ? React.createElement(tag, { key: i, ...attrs }, span.text) : span.text;
+    });
+  return (
+    <article
+      className="mw-structure-row"
+      data-structure-kind={mark.kind}
+      data-review-node-id={node.id}
+      data-depth={depth}
+      tabIndex={-1}
+      role="treeitem"
+      aria-level={depth + 1}
+    >
+      <div className="mw-structure-row-title">
+        {number && <small className="mw-node-number">{number}</small>}
+        <strong>{ink(title)}</strong>
+        {mark.kind === 'origin' && <MoveDestination editor={c} origin={node.id} />}
+        {previous && <small>{previous}</small>}
+        {badge && <small className="mw-structure-badge">{badge}</small>}
+      </div>
+      {mark.kind !== 'origin' && body.some((span) => span.text) && <p>{ink(body)}</p>}
+      {!!summary.length && <p>{ink(summary)}</p>}
+    </article>
+  );
+}
+function OutlineBranch({
+  editor: c,
+  node,
+  depth,
+  grouped = false,
+}: WithEditor & { node: MindNode; depth: number; grouped?: boolean }) {
+  const preview = c.structurePreview;
+  const mark = preview?.marks.get(node.id);
   const closed = !!node.collapsed;
   const showRow =
     depth ||
+    mark ||
     c.value(node, 'body').trim() ||
     closed ||
     c.selection.includes(node.id) ||
     c.editing === node.id ||
     c.outlineEditing === node.id;
+  const groupNode = (n: MindNode) => {
+    const kind = preview?.marks.get(n.id)?.kind;
+    return !!kind && kind !== 'renumber';
+  };
+  const children: React.ReactNode[] = [];
+  if (!closed) {
+    for (let i = 0; i < node.children.length;) {
+      const child = node.children[i++];
+      if (!grouped && groupNode(child)) {
+        const run = [child];
+        while (i < node.children.length && groupNode(node.children[i]))
+          run.push(node.children[i++]);
+        children.push(
+          <div key={child.id} className="mw-structure-outline-group">
+            {run.map((member) => (
+              <OutlineBranch key={member.id} editor={c} node={member} depth={depth + 1} grouped />
+            ))}
+          </div>,
+        );
+      } else
+        children.push(
+          <OutlineBranch
+            key={child.id}
+            editor={c}
+            node={child}
+            depth={depth + 1}
+            grouped={grouped && groupNode(child)}
+          />,
+        );
+    }
+  }
   const branch = (
     <>
-      {!!showRow && <OutlineRow editor={c} node={node} depth={depth} />}
+      {!!showRow &&
+        (mark && preview ? (
+          <ReviewRow editor={c} node={node} depth={depth} mark={mark} preview={preview} />
+        ) : (
+          <OutlineRow editor={c} node={node} depth={depth} />
+        ))}
       {!!node.children.length && (
         <div
           className="mw-fold-group"
@@ -280,21 +376,17 @@ function OutlineBranch({ editor: c, node, depth }: WithEditor & { node: MindNode
             if (el) el.inert = closed;
           }}
         >
-          <div className="mw-fold-clip">
-            {!closed &&
-              node.children.map((child) => (
-                <OutlineBranch key={child.id} editor={c} node={child} depth={depth + 1} />
-              ))}
-          </div>
+          <div className="mw-fold-clip">{children}</div>
         </div>
       )}
+      {node.id === c.creatingParentId && <CreatingChildren language={c.language} />}
     </>
   );
   return depth === 1 ? <div className="mw-chapter-section">{branch}</div> : branch;
 }
 export function OutlineView({ editor: c }: WithEditor) {
   useNodeDrag(c, c.navigation.outline);
-  useListMotion(c.navigation.outline, '.mw-block[data-node-id]');
+  useListMotion(c.navigation.outline, '.mw-block[data-node-id], .mw-chapter-section');
   const root = c.visible[0]?.node;
   return (
     <>

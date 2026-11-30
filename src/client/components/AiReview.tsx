@@ -2,6 +2,8 @@ import React, { useContext, createContext, useEffect, useRef, useState, useMemo 
 import { useReviewDrafts } from '../hooks/useReviewDrafts.ts';
 import { InPlaceEditor } from './InPlaceEditor.tsx';
 import { reviewDiff, sourceChecks, type DiffSpan } from '../../review-diff.ts';
+import { structureSummary, structureCounts } from '../structure-copy.ts';
+import type { TreePatch, NodeRecord } from '../../history.ts';
 import { stripNumber } from '../../numbering.ts';
 import { paragraphSelection } from '../../paragraphs.ts';
 import {
@@ -80,6 +82,63 @@ function TreeEdit({
         );
       })}
     </div>
+  );
+}
+function StructureRecords({ editor: c, patch }: WithEditor & { patch: TreePatch }) {
+  const names = new Map(c.rows.map(({ node }) => [node.id, node.title]));
+  const previousNames = new Map(names);
+  for (const { id, before, after } of patch.changes) {
+    if (before) previousNames.set(id, before.title);
+    if (after) names.set(id, after.title);
+  }
+  function describe(record: NodeRecord | null, titles: Map<string, string>) {
+    if (!record) return '∅';
+    return [
+      record.title,
+      record.body,
+      record.note,
+      record.children.map((id, i) => `${i + 1}. ${titles.get(id) ?? id}`).join('\n'),
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+  return (
+    <ul>
+      {patch.changes.map(({ id, before, after }) => (
+        <li key={id}>
+          <strong>{c.t('beforeAi')}</strong>
+          <pre>{describe(before, previousNames)}</pre>
+          <strong>{c.t('afterAi')}</strong>
+          <pre>{describe(after, names)}</pre>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function StructureDetails({
+  editor: c,
+  patch,
+  summary,
+}: WithEditor & { patch: TreePatch; summary: ReturnType<typeof structureSummary> }) {
+  const [open, setOpen] = useState(false);
+  const label = c.t('structureChanges').replace('{n}', String(patch.changes.length));
+  return (
+    <details className="mw-structure-details" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary
+        className="mw-structure-summary"
+        title={label}
+        aria-label={[...summary.map((item) => item.text), label].join(' · ')}
+      >
+        {(summary.length ? summary : [{ kind: undefined, text: label }]).map(({ kind, text }) => (
+          <span key={text} data-structure-kind={kind}>
+            {text}
+          </span>
+        ))}
+        <Icon name="down" />
+      </summary>
+      {open && <StructureRecords editor={c} patch={patch} />}
+    </details>
   );
 }
 function SourceChecks({
@@ -189,8 +248,9 @@ function useReviewFlow(c: WithEditor['editor'], addReview?: (pin: RevisionPin) =
   const disabled =
     submitting || c.locked || c.busy || !!(current && c.revising.includes(current.key));
   function begin() {
-    if (!current || disabled || current.reason) return;
+    if (!current || disabled || current.reason || current.entry.field === 'structure') return;
     c.enterReview(current.key);
+    if (current.entry.field === 'title' && c.view !== 'preview') c.setView('preview');
     setEditing(current.key);
   }
   function change(value?: SuggestionEdit) {
@@ -211,7 +271,7 @@ function useReviewFlow(c: WithEditor['editor'], addReview?: (pin: RevisionPin) =
     }
   }
   async function quote(discard = false) {
-    if (!current || !addReview || disabled) return;
+    if (!current || !addReview || disabled || current.entry.field === 'structure') return;
     const { batch, entry } = current;
     const saved = discard
       ? await hand.change(batch.id, entry, undefined)
@@ -367,7 +427,7 @@ export function AiReview({ editor: c }: WithEditor) {
     (!body ||
       (/^[^。！？.!?\n]+[。！？.!?]?$/u.test(body) && !body.startsWith(stripNumber(title))));
   const checks = useMemo(() => {
-    if (entry.field === 'children' || reason) return [];
+    if (entry.field === 'children' || entry.field === 'structure' || reason) return [];
     const before =
       entry.field === 'body' && entry.paragraphs
         ? paragraphSelection(entry.before, entry.paragraphs)
@@ -380,6 +440,10 @@ export function AiReview({ editor: c }: WithEditor) {
       ).merged,
     );
   }, [entry, edit, reason]);
+  const summary = c.structurePreview
+    ? structureSummary(structureCounts(c.structurePreview), c.language)
+    : [];
+  const isGroup = entry.field === 'structure' || (entry.field === 'title' && !!c.structurePreview);
   return (
     <>
       <div className="mw-flow-head">
@@ -389,6 +453,19 @@ export function AiReview({ editor: c }: WithEditor) {
             .replace('{n}', String(index + 1))
             .replace('{m}', String(items.length))}
         </strong>
+        {entry.field === 'structure' ? (
+          <StructureDetails editor={c} patch={entry.patch} summary={summary} />
+        ) : (
+          !!summary.length && (
+            <div className="mw-structure-summary">
+              {summary.map(({ kind, text }) => (
+                <span key={text} data-structure-kind={kind}>
+                  {text}
+                </span>
+              ))}
+            </div>
+          )
+        )}
         <details className="mw-flow-location">
           <summary title={location}>
             <span>{nodeLocation}</span>
@@ -422,22 +499,27 @@ export function AiReview({ editor: c }: WithEditor) {
               {reason === 'changedField' &&
                 row &&
                 entry.field !== 'children' &&
+                entry.field !== 'structure' &&
                 !row.node[entry.field]?.trim() &&
                 ' · ' + c.t('emptyCurrent')}
             </small>
           )}
           <div className="mw-flow-decisions">
             <button
+              data-return-to-surface
               className="mw-primary"
               disabled={disabled || !!reason || edit !== undefined}
               onClick={() => void c.perform(() => c.decideAi(batch.id, [entry], true))}
             >
-              {c.t('acceptNode')}
+              {c.t(isGroup ? 'applyStructureGroup' : 'acceptNode')}
             </button>
-            <button disabled={disabled || !!reason} onClick={flow.begin}>
-              {c.t(edit === undefined ? 'editAdopt' : 'useDraft')}
-            </button>
+            {entry.field !== 'structure' && (
+              <button disabled={disabled || !!reason} onClick={flow.begin}>
+                {c.t(edit === undefined ? 'editAdopt' : 'useDraft')}
+              </button>
+            )}
             <button
+              data-return-to-surface
               className="mw-ghost"
               disabled={disabled}
               onClick={() => {
@@ -445,7 +527,7 @@ export function AiReview({ editor: c }: WithEditor) {
                   void c.perform(() => c.decideAi(batch.id, [entry], false));
               }}
             >
-              {c.t('rejectNode')}
+              {c.t(isGroup ? 'discardStructureGroup' : 'rejectNode')}
             </button>
             {group.length > 1 && (
               <div
@@ -456,12 +538,14 @@ export function AiReview({ editor: c }: WithEditor) {
                   {chapter && c.labels.get(chapter)} ({group.length})
                 </small>
                 <button
+                  data-return-to-surface
                   disabled={disabled || !chapter}
                   onClick={() => void c.perform(() => bulk(group, true, location))}
                 >
                   {c.t('applyChapter')}
                 </button>
                 <button
+                  data-return-to-surface
                   disabled={disabled || !chapter}
                   onClick={() => void c.perform(() => bulk(group, false, location))}
                 >
@@ -469,47 +553,53 @@ export function AiReview({ editor: c }: WithEditor) {
                 </button>
               </div>
             )}
-            <details className="mw-flow-extra">
-              <summary aria-label={c.t('moreReview')}>
-                <Icon name="more" />
-              </summary>
-              <div>
-                <button disabled={disabled || !!reason} onClick={flow.requestQuote}>
-                  {c.t('reviewQuote')}
-                </button>
-                <button
-                  disabled={disabled}
-                  onClick={() =>
-                    void c.perform(() =>
-                      bulk(
-                        items.filter((i) => i.batch.id === batch.id),
-                        true,
-                        c.t('reviewBatch'),
-                      ),
-                    )
-                  }
-                >
-                  {c.t('acceptAll')}
-                </button>
-                <button
-                  disabled={disabled}
-                  onClick={() =>
-                    void c.perform(() =>
-                      bulk(
-                        items.filter((i) => i.batch.id === batch.id),
-                        false,
-                        c.t('reviewBatch'),
-                      ),
-                    )
-                  }
-                >
-                  {c.t('batchDiscard')}
-                </button>
-                {batch.progress && (
-                  <small>{reviewProgressText(c.t('reviewProgress'), batch.progress)}</small>
-                )}
-              </div>
-            </details>
+            {(entry.field !== 'structure' || items.length > 1 || batch.progress) && (
+              <details className="mw-flow-extra">
+                <summary aria-label={c.t('moreReview')}>
+                  <Icon name="more" />
+                </summary>
+                <div>
+                  {entry.field !== 'structure' && (
+                    <button disabled={disabled || !!reason} onClick={flow.requestQuote}>
+                      {c.t('reviewQuote')}
+                    </button>
+                  )}
+                  <button
+                    data-return-to-surface
+                    disabled={disabled}
+                    onClick={() =>
+                      void c.perform(() =>
+                        bulk(
+                          items.filter((i) => i.batch.id === batch.id),
+                          true,
+                          c.t('reviewBatch'),
+                        ),
+                      )
+                    }
+                  >
+                    {c.t('acceptAll')}
+                  </button>
+                  <button
+                    data-return-to-surface
+                    disabled={disabled}
+                    onClick={() =>
+                      void c.perform(() =>
+                        bulk(
+                          items.filter((i) => i.batch.id === batch.id),
+                          false,
+                          c.t('reviewBatch'),
+                        ),
+                      )
+                    }
+                  >
+                    {c.t('batchDiscard')}
+                  </button>
+                  {batch.progress && (
+                    <small>{reviewProgressText(c.t('reviewProgress'), batch.progress)}</small>
+                  )}
+                </div>
+              </details>
+            )}
           </div>
           {flow.choosing && (
             <div className="mw-review-choice">

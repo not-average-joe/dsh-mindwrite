@@ -9,6 +9,7 @@ import {
 } from '../../document-profile.ts';
 import { makeNode } from '../../model.ts';
 import { compose } from '../../format.ts';
+import { Icon } from './Icon.tsx';
 import type { WithEditor } from './toolbar.tsx';
 
 export function DocumentProfile({ editor: c }: WithEditor) {
@@ -144,6 +145,87 @@ export function DocumentProfile({ editor: c }: WithEditor) {
           {c.t('applyProfile')}
         </button>
       </footer>
+    </section>
+  );
+}
+
+export function OriginalNumberingNotice({ editor: c }: WithEditor) {
+  const issue = c.snapshot?.originalNumbering?.irregular;
+  if (!issue) return null;
+  return (
+    <aside className="mw-original-warning" role="status">
+      <Icon name="warning" />
+      <span>
+        {c.t('originalIrregular')}（{issue}） · {c.t('originalRetained')}
+      </span>
+      <button
+        type="button"
+        disabled={c.busy || c.locked}
+        onClick={() => {
+          // This button disappears after renumbering. Keep the next undo keystroke in the editor.
+          c.editorElement.current?.focus({ preventScroll: true });
+          void c.perform(() => c.updateOriginalNumbering('original-renumber'));
+        }}
+      >
+        {c.t('renumberOriginal')}
+      </button>
+    </aside>
+  );
+}
+
+export function OriginalProfile({ editor: c }: WithEditor) {
+  const snapshot = c.snapshot!;
+  const levels = snapshot.originalNumbering!.levels;
+  const samples = levels.some((s) => s.trim())
+    ? levels.map((s) => s.trim() || c.t('none')).join(' → ')
+    : '';
+  return (
+    <section
+      role="dialog"
+      aria-label={c.t('originalMode')}
+      className="mw-profile-panel mw-original-profile"
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          c.openDrawer(null);
+        }
+      }}
+    >
+      <header>
+        <strong>{c.t('originalMode')}</strong>
+        <button type="button" aria-label={c.t('close')} onClick={() => c.openDrawer(null)}>
+          <Icon name="close" />
+        </button>
+      </header>
+      <dl>
+        <dt>{c.t('scheme')}</dt>
+        <dd>{samples ? c.t('continueNumbering') + ' · ' + samples : c.t('originalNoNumber')}</dd>
+        <dt>{c.t('documentType')}</dt>
+        <dd>{c.t('originalGenericGuide')}</dd>
+        <dt>{c.t('pageStyle')}</dt>
+        <dd>{c.t('originalPageStyle')}</dd>
+        {snapshot.sourceFile && (
+          <>
+            <dt>
+              {c.t(snapshot.sourceFile.location === 'upload' ? 'originalUpload' : 'originalSource')}
+            </dt>
+            <dd>
+              <bdi>{snapshot.sourceFile.path}</bdi>
+            </dd>
+          </>
+        )}
+      </dl>
+      <div className="mw-original-convert">
+        <p>{c.t(c.hasOriginalWord ? 'convertWordWarning' : 'convertWarning')}</p>
+        <button
+          type="button"
+          className="mw-primary"
+          disabled={c.locked || c.busy}
+          onClick={() => void c.perform(() => c.updateOriginalNumbering('original-convert'))}
+        >
+          {c.t('convertOriginal')}
+        </button>
+      </div>
     </section>
   );
 }

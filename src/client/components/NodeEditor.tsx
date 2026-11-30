@@ -1,7 +1,7 @@
 import React, { useLayoutEffect, useRef, useState } from 'react';
 import type { MindNode } from '../../model.ts';
 import { nodeTitleParts } from '../map-card.ts';
-import { editedTitle } from '../../numbering.ts';
+import { editedTitle, type NumberedTitle } from '../../numbering.ts';
 import type { EditorController } from '../hooks/useEditor.ts';
 import { composing } from '../keyboard.ts';
 import { Icon } from './Icon.tsx';
@@ -91,8 +91,16 @@ function MapRootTitle({ text }: { text: string }) {
     </>
   );
 }
-export function NodeTitle({ editor: c, node }: Props) {
-  const heading = c.numbers.get(node.id);
+export function NodeTitle({
+  editor: c,
+  node,
+  projectedNumber,
+  former,
+}: Props & {
+  projectedNumber?: NumberedTitle;
+  former?: string;
+}) {
+  const heading = projectedNumber ?? c.numbers.get(node.id);
   const raw = c.value(node, 'title');
   const editableHeading = c.profile.legacy ? undefined : heading;
   const { editable, text } = nodeTitleParts(node, raw, heading, c.profile.legacy);
@@ -169,6 +177,7 @@ export function NodeTitle({ editor: c, node }: Props) {
       <span className="mw-title-text">
         {c.view === 'map' && c.snapshot?.root.id === node.id ? <MapRootTitle text={text} /> : text}
       </span>
+      {former && <small className="mw-structure-former">{former}</small>}
     </span>
   );
 }
@@ -258,6 +267,9 @@ export function BodyNoteFields({ editor: c, node }: Props) {
           </button>
         ))}
       </div>
+      {field === 'body' && c.originalTableText(node) && (
+        <small className="mw-original-table-hint">{c.t('originalTableEditHint')}</small>
+      )}
       {input(field)}
       <details key={node.id} className="mw-writing-note">
         <summary>

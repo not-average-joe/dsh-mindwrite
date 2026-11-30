@@ -44,11 +44,14 @@ export function exportBasename(title: string, now = new Date()): string {
 /** writeExclusive must create-if-absent atomically, returning false only for an existing name. */
 export async function saveUniqueExport(
   title: string,
-  extension: 'docx' | 'md',
+  extension: 'docx' | 'pdf' | 'md',
   writeExclusive: (filename: string) => Promise<boolean>,
   now = new Date(),
+  useExactName = false,
 ): Promise<string> {
-  const base = exportBasename(title, now);
+  const base = useExactName
+    ? cleanFilename(title.replace(/\.(docx|pdf)$/iu, ''), MAX_FILENAME_BYTES - 12)
+    : exportBasename(title, now);
   for (let index = 1; index <= 10000; index++) {
     const filename = `${base}${index === 1 ? '' : '-' + index}.${extension}`;
     if (await writeExclusive(filename)) return filename;

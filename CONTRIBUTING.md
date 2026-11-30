@@ -1,6 +1,6 @@
 # 参与贡献 · Contributing
 
-欢迎提交缺陷、功能建议和修复。较大的功能或界面调整，请先开 Issue 说明写作场景和预期结果。For a substantial feature or UI change, open an issue first so we can discuss the workflow. [Issues](https://github.com/oOMickey/dsh-mindwrite/issues/new/choose)
+欢迎提交缺陷、功能建议和修复。较大的功能或界面调整，请先开 Issue 说明写作场景和预期结果。For a substantial feature or UI change, open an issue first so we can discuss the workflow. [Issues](https://github.com/not-average-joe/dsh-mindwrite/issues/new/choose)
 
 报告缺陷请附宿主和插件版本、操作系统、复现步骤、预期与实际结果。请用与工作无关的占位文字复现，例如「示例章节」「示例正文」，不要上传真实或仿真的公文内容。截图和日志中请遮住用户名、路径和凭据。Use unrelated placeholders such as “Example chapter” and “Example text.” Keep real or simulated official documents out of reports and attachments. Redact usernames, file paths and credentials from screenshots and logs.
 
@@ -24,12 +24,12 @@ When updating docx, rebuild its tagged source with its lockfile. Compare the ESM
 
 ## 隔离试装 / Test the package locally
 
-在 POSIX shell 中新建独立的 DSH Web 配置，再试装 0.8.10 安装包。In a POSIX shell, initialize a fresh Web profile and install the archive.
+在 POSIX shell 中新建独立的 DSH Web 配置，再试装 0.8.12 安装包。In a POSIX shell, initialize a fresh Web profile and install the archive.
 
 ```sh
 export DSH_HOME="$(mktemp -d)"
 npm exec -- dsh --profile web --dump-config
-npm exec -- dsh plugin --profile web add "$PWD/dsh-mindwrite-0.8.10.tgz"
+npm exec -- dsh plugin --profile web add "$PWD/dsh-mindwrite-0.8.12.tgz"
 npm exec -- dsh --profile web --dump-config
 npm exec -- dsh web --no-open
 ```

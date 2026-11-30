@@ -1,6 +1,14 @@
 import { naturalParagraphs } from './paragraphs.ts';
 import { flatten, makeNode, type MindNode } from './model.ts';
-import { readMarker, stripNumber, titleNumber, titlePositions } from './numbering.ts';
+import {
+  inspectOriginalNumbering,
+  readMarker,
+  stripNumber,
+  titleNumber,
+  titlePositions,
+} from './numbering.ts';
+import type { ImportMode, OriginalNumbering, WordOrdinalStyle } from './document-profile.ts';
+export type { ImportMode } from './document-profile.ts';
 import {
   classifyImportParagraphs,
   analyzeImportNumbering,
@@ -40,7 +48,8 @@ export interface ImportResult extends Pick<ImportDetection, 'documentType' | 'nu
   report: ImportReport;
   paragraphs: ImportParagraphEvidence[];
   importNumbering?: ImportNumbering;
-  detection: ImportDetection;
+  originalNumbering?: OriginalNumbering;
+  detection?: ImportDetection;
 }
 export function importSummary(root: MindNode) {
   const levels = new Set<number>();
@@ -173,18 +182,21 @@ export function importParagraphs(
   fallbackTitle: string,
   source: ImportReport['source'] = 'markdown',
   revisions: ImportReport['revisions'] = { accepted: true, insertions: 0, deletions: 0 },
+  mode: ImportMode = 'smart',
 ): ImportResult {
-  const paragraphs = classifyImportParagraphs(input, source);
+  const paragraphs = classifyImportParagraphs(input, source, mode === 'original');
   const title = paragraphs
     .filter((p) => p.evidence === 'document-title')
     .map((p) => p.text.trim())
     .join('\n');
   const root = makeNode({ title: title || fallbackTitle });
-  const statutory = paragraphs.find((p) => p.level)?.marker?.family === 'official';
+  const statutory =
+    mode === 'smart' && paragraphs.find((p) => p.level)?.marker?.family === 'official';
   const losses: NonNullable<ImportReport['losses']> = [];
   const tables: NonNullable<ImportReport['tables']> = [];
   const evidence: ImportParagraphEvidence[] = [];
   const prefixes: Record<string, string> = {};
+  const sourceStyles = new Map<string, WordOrdinalStyle>();
   const wordSources = new Map<MindNode, { text: string; implicitBodyLength?: number }>();
   const stack = [{ node: root, level: 0, depth: 0 }];
   let preamble: MindNode | undefined;
@@ -235,7 +247,7 @@ export function importParagraphs(
       const legal = marker?.family === 'official' ? marker : undefined;
       const article = legal?.level === 2;
       while (stack.length > 1 && stack.at(-1)!.level >= level) stack.pop();
-      if (article && !headingLevel && stack.at(-1)!.level === 0) {
+      if (mode !== 'original' && article && !headingLevel && stack.at(-1)!.level === 0) {
         const section = makeNode({ title: '正文' });
         root.children.push(section);
         stack.push({ node: section, level: 1, depth: 1 });
@@ -272,10 +284,48 @@ export function importParagraphs(
         content = content.trimStart().slice(paragraph.sharedPrefix.length);
       else if (legal && !nativeList)
         content = content.trimStart().slice(legal.prefix.length).trim();
-      const inline = legal && legal.level > 1 && (!headingLevel || !!paragraph.inlineBody);
+      const inline =
+        legal &&
+        legal.level > 1 &&
+        !legal.marker.endsWith('节') &&
+        (!headingLevel || !!paragraph.inlineBody);
       const bracket =
         inline && article && !paragraph.inlineBody ? /^【([^】]+)】/.exec(content) : null;
       const inlineTitle = paragraph.inlineBody?.title ?? bracket?.[1];
+      if (mode === 'original') {
+        // An automatic Word label may never appear in the accepted text runs.
+        // Keep that label as part of the literal heading for archived readers.
+        const line = nativeList ? sourceText.trimStart() : paragraph.text.trimStart();
+        const prefix = nativeList
+          ? (paragraph.sharedPrefix ??
+            nativeList.label + line.slice(nativeList.label.length).match(/^[^\S\r\n]*/u)![0])
+          : (paragraph.numberRun ?? authorMarker?.prefix ?? '');
+        // A numbered clause printed inline is editable prose. Keep any printed
+        // bracket title; do not invent a summary or copy prose into two fields.
+        const body = inline ? content.slice(bracket?.[0].length ?? 0) : '';
+        const originalTitle = inline ? prefix + (inlineTitle ? `【${inlineTitle}】` : '') : line;
+        const node = makeNode({
+          title: originalTitle || text,
+          body,
+          ...(legal &&
+            !legal.marker.endsWith('节') && {
+              sourceNumber: { unit: officialUnits[legal.level - 1], number: legal.path[0] },
+            }),
+        });
+        if (prefix && node.title.startsWith(prefix)) {
+          prefixes[node.id] = prefix;
+          if (nativeList?.wordStyle)
+            sourceStyles.set(node.id, {
+              ...nativeList.wordStyle,
+              after: nativeList.wordStyle.after + prefix.slice(nativeList.label.length),
+            });
+        }
+        parent.node.children.push(node);
+        node.sourceText = sourceText;
+        record(node);
+        stack.push({ node, level, depth });
+        continue;
+      }
       const node = makeNode({
         title: inline
           ? (inlineTitle ?? summarizeTitle(content))
@@ -354,6 +404,8 @@ export function importParagraphs(
   // A line containing only the article number takes its summary from the following body.
   for (const { node } of flatten(root))
     if (node.titleSource === 'auto') node.title = summarizeTitle(node.body);
+  // Bind against the actual source order once. Source mode renders the literal
+  // reference until conversion, even if its target has moved in the meantime.
   bindReferences(root);
   const nativeStarts = new Map(
     evidence.flatMap((p) =>
@@ -366,11 +418,34 @@ export function importParagraphs(
   if (losses.length) report.losses = losses;
   report.tableCount = tables.reduce((n, table) => n + table.count, 0);
   report.tables = tables;
+  if (mode === 'original') {
+    const originalNumbering = inspectOriginalNumbering(root, prefixes, sourceStyles);
+    // Archived readers validate the old index. Keep newer spellings in the
+    // optional source metadata, while retaining literal titles for downgrade.
+    const legacy: Record<string, string> = {};
+    for (const [id, prefix] of Object.entries(prefixes)) {
+      if (readMarker(prefix)?.prefix === prefix) legacy[id] = prefix;
+      else (originalNumbering.prefixes ??= {})[id] = prefix;
+    }
+    return {
+      root,
+      report,
+      paragraphs: evidence,
+      documentType: 'article',
+      numberingScheme: 'none',
+      originalNumbering,
+      ...(Object.keys(legacy).length && { importNumbering: { prefixes: legacy } }),
+    };
+  }
   const analysis = analyzeImportNumbering(root, evidence, prefixes, title, fallbackTitle);
   const { documentType, numberingScheme } = analysis.detection;
   return { root, report, paragraphs: evidence, documentType, numberingScheme, ...analysis };
 }
-export function importMarkdownDetailed(text: string, fallbackTitle = '导入文档'): ImportResult {
+export function importMarkdownDetailed(
+  text: string,
+  fallbackTitle = '导入文档',
+  mode: ImportMode = 'smart',
+): ImportResult {
   let fence = '',
     table = false,
     quotedParagraph = false;
@@ -411,9 +486,12 @@ export function importMarkdownDetailed(text: string, fallbackTitle = '导入文�
       if (heading) {
         table = false;
         const trimmed = heading[2].trimEnd();
-        const content = trimmed.endsWith('#')
-          ? trimmed.replace(/#+$/u, '').trimEnd() || '#'
-          : heading[2];
+        const content =
+          mode === 'original'
+            ? trimmed.replace(/[ \t]+#+$/u, '')
+            : trimmed.endsWith('#')
+              ? trimmed.replace(/#+$/u, '').trimEnd() || '#'
+              : heading[2];
         return { text: content, heading: heading[1].length, sourceLine: raw };
       }
       table =
@@ -421,5 +499,5 @@ export function importMarkdownDetailed(text: string, fallbackTitle = '导入文�
         (table || /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$/u.test(lines[i + 1] ?? ''));
       return table ? { text: raw, literal: true } : { text: raw };
     });
-  return importParagraphs(paragraphs, fallbackTitle);
+  return importParagraphs(paragraphs, fallbackTitle, 'markdown', undefined, mode);
 }

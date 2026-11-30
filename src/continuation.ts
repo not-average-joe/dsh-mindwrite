@@ -10,19 +10,26 @@ import {
 } from './suggestions.ts';
 
 export function reviewRange(entry: Suggestion) {
+  if (entry.field === 'structure') return '整组结构改动';
   if (entry.field === 'body' && entry.paragraphs)
     return entry.paragraphs.map((n) => `第 ${n} 段`).join('、');
   return { body: '正文', title: '标题', note: '写作说明', children: '新增下级' }[entry.field];
 }
 
 export function scopeMatches(
-  scope: Pick<Scope, 'mode' | 'ids' | 'paragraphs'>,
+  scope: Pick<Scope, 'mode' | 'ids' | 'paragraphs' | 'structureIds'>,
   batches: SuggestionBatch[],
 ) {
   const field = { polish: 'body', expand: 'children', title: 'title', note: 'note' }[scope.mode];
   const ids = new Set(scope.ids);
   return batches.flatMap((b) =>
     b.entries.flatMap((entry) => {
+      if (entry.field === 'structure') {
+        const allowed = new Set(scope.structureIds ?? scope.ids);
+        return entry.patch.changes.some((change) => allowed.has(change.id))
+          ? [{ batchId: b.id, entry: entry as Suggestion, exact: false }]
+          : [];
+      }
       if (!ids.has(entry.id) || entry.field !== field) return [];
       const requested =
         scope.paragraphs?.filter((p) => p.nodeId === entry.id).map((p) => p.ordinal) ?? [];
@@ -62,6 +69,8 @@ export const changedDraft = () =>
   new MindError('REVIEW_DRAFT', '这条建议的手改稿已变化，请点待审稿或“继续改”重新选择。');
 
 export function verifyOriginal(root: MindNode, entry: Suggestion) {
+  if (entry.field === 'structure')
+    throw new MindError('SUGGESTION', '请先整组采用或放弃结构建议。');
   const node = flatten(root).find(({ node }) => node.id === entry.id)?.node;
   if (!node) throw new MindError('REVIEW_GONE', zh.reviewTargetDeleted);
   if (entry.field === 'children') {
@@ -80,6 +89,7 @@ export function verifyOriginal(root: MindNode, entry: Suggestion) {
 }
 
 export function revisionBase(entry: Suggestion, edited?: SuggestionEdit) {
+  if (entry.field === 'structure') throw new MindError('SUGGESTION', '请整组处理结构建议。');
   if (edited === undefined)
     return entry.field === 'children' ? entry.additions.map((a) => a.node) : entry.after;
   if (entry.field === 'children') {
@@ -93,6 +103,13 @@ export function revisionBase(entry: Suggestion, edited?: SuggestionEdit) {
 }
 
 export function pendingSummary(entry: ReviewedSuggestion) {
+  if (entry.field === 'structure')
+    return {
+      title: entry.title,
+      field: entry.field,
+      range: reviewRange(entry),
+      changed: entry.patch.changes.length,
+    };
   const preview = (text: string) => Array.from(text).slice(0, 100).join('');
   const excerpt = (text: string) => {
     try {

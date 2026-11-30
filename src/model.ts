@@ -88,6 +88,8 @@ export interface MindDocument extends ProfileFields {
   importNumbering?: ImportNumbering;
   historyLimited?: boolean;
   sourceRoot?: MindNode;
+  /** Imported numbering warning restored by undoing an explicit renumber. */
+  originalRenumberWarning?: string;
   lastAdoption?: Adoption;
   additionalAdoptions?: Adoption[];
   /** Pending suggestions for these nodes follow the node through deletion, undo and redo. */
@@ -100,6 +102,8 @@ export interface MindDocument extends ProfileFields {
 export type Expansion = 'one' | 'articles' | 'unlimited';
 export interface Scope {
   revisions?: RevisionTarget[];
+  /** The author sent a review card, rather than a regular selection that matched an existing suggestion. */
+  explicitReview?: boolean;
   revisionToken?: string;
   quoteMessage?: string;
   references?: {
@@ -111,6 +115,8 @@ export interface Scope {
     totalCharacters?: number;
   }[];
   paragraphs?: ParagraphGrant[];
+  /** Whole-node members frozen by signed range cards, including covered descendants. */
+  structureIds?: string[];
   expansion?: Expansion;
   sessionId: string;
   key: string;
@@ -315,7 +321,45 @@ export function parseDocument(text: string): MindDocument {
     z.array(z.string().min(1)).parse(d.deletedReviewTargets);
   if (d.expansionDefault) z.enum(['one', 'articles', 'unlimited']).parse(d.expansionDefault);
   if (d.importReport) importReportSchema.parse(d.importReport);
+  if (d.originalRenumberWarning !== undefined)
+    z.string().min(1).max(1200).parse(d.originalRenumberWarning);
   if (d.importNumbering !== undefined) importNumberingSchema.parse(d.importNumbering);
+  if (d.originalNumbering !== undefined)
+    z.object({
+      levels: z.array(z.string().max(500)).max(maxNodeDepth),
+      prefixes: z
+        .record(z.string().max(160), z.string().min(1).max(500))
+        .refine((v) => Object.keys(v).length <= 3000)
+        .optional(),
+      wordStyles: z
+        .record(
+          z.string().regex(/^[1-9]\d?$/u),
+          z.object({
+            format: z.enum([
+              'upperLetter',
+              'lowerLetter',
+              'upperRoman',
+              'lowerRoman',
+              'decimalZero',
+            ]),
+            before: z.string().max(500),
+            after: z.string().max(500),
+          }),
+        )
+        .optional(),
+      irregular: z.string().max(1200).optional(),
+      continuousArticles: z.boolean().optional(),
+    }).parse(d.originalNumbering);
+  if (d.originalMapDigest !== undefined)
+    z.string()
+      .regex(/^[a-f0-9]{64}$/u)
+      .parse(d.originalMapDigest);
+  if (d.sourceFile !== undefined)
+    z.object({
+      path: z.string().min(1).max(4096),
+      sha256: z.string().regex(/^[a-f0-9]{64}$/u),
+      location: z.enum(['workspace', 'upload']),
+    }).parse(d.sourceFile);
   d.history.forEach((h) => {
     if (typeof h.id !== 'string' || typeof h.label !== 'string')
       throw new MindError('INVALID_DOCUMENT', '历史格式错误');
@@ -327,26 +371,51 @@ export function parseDocument(text: string): MindDocument {
   });
   return d;
 }
-export function checkScope(scope: Scope, operations: Operation[]): void {
+function legacyOperation(scope: Scope, selected: Set<string>, op: Operation) {
+  if (scope.mode === 'expand') return op.type === 'add' && selected.has(op.parentId);
+  if (op.type !== 'update' || !selected.has(op.id) || op.collapsed !== undefined) return false;
+  if (scope.mode === 'note')
+    return op.body === undefined && op.title === undefined && op.note !== undefined;
+  if (op.note !== undefined) return false;
+  return scope.mode === 'title'
+    ? op.body === undefined && op.title !== undefined
+    : op.title === undefined && op.body !== undefined;
+}
+export function checkScope(scope: Scope, operations: Operation[], root?: MindNode): void {
   if (scope.cancelled) throw new MindError('CANCELLED', '本次 AI 操作已取消');
+  const selected = new Set(scope.ids);
+  const whole = new Set(scope.revisions ? [] : scope.structureIds);
+  const movesSubtree = operations.some((op) => ['move', 'merge', 'delete'].includes(op.type));
+  const covered = new Set<string>();
+  if (root && whole.size && movesSubtree) {
+    // A node-only card may cover a parent without granting its children.
+    // Moving, deleting or merging that parent would also affect every descendant.
+    for (const { node } of flatten(root).reverse())
+      if (whole.has(node.id) && node.children.every((c) => covered.has(c.id))) covered.add(node.id);
+  }
   for (const op of operations) {
-    const allowed =
-      scope.mode === 'expand'
-        ? op.type === 'add' && scope.ids.includes(op.parentId)
-        : op.type === 'update' &&
-          scope.ids.includes(op.id) &&
-          op.collapsed === undefined &&
-          (scope.mode === 'note'
-            ? op.body === undefined && op.title === undefined && op.note !== undefined
-            : op.note === undefined &&
-              (scope.mode === 'title'
-                ? op.body === undefined && op.title !== undefined
-                : op.title === undefined && op.body !== undefined));
+    let allowed = legacyOperation(scope, selected, op);
+    if (whole.size) {
+      switch (op.type) {
+        case 'update':
+          allowed ||= whole.has(op.id) && op.collapsed === undefined;
+          break;
+        case 'add':
+          allowed ||= whole.has(op.parentId);
+          break;
+        case 'move':
+          allowed = covered.has(op.id) && whole.has(op.parentId);
+          break;
+        case 'delete':
+          allowed = covered.has(op.id);
+          break;
+        case 'merge':
+          allowed = op.ids.includes(op.targetId) && op.ids.every((id) => covered.has(id));
+          break;
+      }
+    }
     if (!allowed)
-      throw new MindError(
-        'SCOPE_VIOLATION',
-        '越界：本次只允许修改选中的节点与获准字段，整批未保存',
-      );
+      throw new MindError('SCOPE_VIOLATION', '越界：操作超出本轮引用的范围，整批未保存');
   }
 }
 export function foldUpdate(op: Operation) {
@@ -368,7 +437,7 @@ export function applyOperations(root: MindNode, input: Operation[], scope?: Scop
     .min(1)
     .max(folding || movingOrDeleting ? 3000 : 1000)
     .parse(input);
-  if (scope) checkScope(scope, operations);
+  if (scope) checkScope(scope, operations, root);
   const next = structuredClone(root);
   const foldNodes = folding ? new Map(flatten(next).map(({ node }) => [node.id, node])) : undefined;
   for (const op of operations) {

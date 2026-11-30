@@ -82,7 +82,7 @@ function location(
   }
   return undefined;
 }
-export function checkReferences(root: MindNode): ReferenceCheck[] {
+export function checkReferences(root: MindNode, preserveOriginal = false): ReferenceCheck[] {
   const rows = flatten(root),
     nodes = new Map(rows.map(({ node }) => [node.id, node]));
   const numbers = numbering(root),
@@ -98,13 +98,14 @@ export function checkReferences(root: MindNode): ReferenceCheck[] {
         continue;
       }
       if (position) covered.push(position);
-      let status: ReferenceStatus = reference.needsReview
-        ? 'edited'
-        : reference.targets.length > 1
-          ? 'ambiguous'
-          : reference.targets.length === 0
-            ? 'dangling'
-            : 'resolved';
+      let status: ReferenceStatus =
+        reference.needsReview || preserveOriginal
+          ? 'edited'
+          : reference.targets.length > 1
+            ? 'ambiguous'
+            : reference.targets.length === 0
+              ? 'dangling'
+              : 'resolved';
       let current = reference.text;
       const target = reference.targets[0];
       if (status === 'resolved') {

@@ -2,11 +2,11 @@
 
 **简体中文** | [English](README.en.md) · [快速安装](#快速安装) · [隐私与限制](#隐私说明与已知限制)
 
-[![最新版本](https://img.shields.io/github/v/release/oOMickey/dsh-mindwrite?style=flat-square&label=%E7%89%88%E6%9C%AC)](https://github.com/oOMickey/dsh-mindwrite/releases/latest)
+[![最新版本](https://img.shields.io/github/v/release/not-average-joe/dsh-mindwrite?style=flat-square&label=%E7%89%88%E6%9C%AC)](https://github.com/not-average-joe/dsh-mindwrite/releases/latest)
 ![DSH 版本要求 >=0.2.2-rc.3 <0.3.0](https://img.shields.io/badge/DSH-%3E%3D0.2.2--rc.3%20%3C0.3.0-2f6f4f?style=flat-square)
 [![许可证 MIT](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-blue?style=flat-square)](LICENSE)
 
-在 **DeepSeek Harness（DSH）** 里写长文本：论文、研究报告、项目方案、工作总结都适用。先用导图和大纲搭好章节，再把 AI 的改稿放回全文里逐句核对，由你决定哪些内容进入正式稿，最后导出 Word 或 Markdown。
+在 **DeepSeek Harness（DSH）** 里写长文本：论文、研究报告、项目方案、工作总结都适用。先用导图和大纲搭好章节，再把 AI 的改稿放回全文里逐句核对，由你决定哪些内容进入正式稿，最后导出 Word、PDF 或 Markdown。
 
 <sub>独立开源插件，基于 DeepSeek Harness（DSH）插件机制构建，与深度求索（DeepSeek）无隶属、合作或官方背书关系。</sub>
 
@@ -18,7 +18,7 @@
 - **运行环境**：DSH Desktop 自带运行环境，无需另装；Web/CLI 版需要 Node.js `>=24.9.0`。Word 导入和导出组件已随安装包提供。
 
 > [!IMPORTANT]
-> 本插件**只通过本仓库的 [GitHub Releases](https://github.com/oOMickey/dsh-mindwrite/releases) 分发**，**npm 上同名的包不是我们发布的**，请勿从 npm 安装。
+> 本插件**只通过本仓库的 [GitHub Releases](https://github.com/not-average-joe/dsh-mindwrite/releases) 分发**，**npm 上同名的包不是我们发布的**，请勿从 npm 安装。
 
 ### 第一步：复制安装包地址并安装
 
@@ -26,7 +26,7 @@
 2. 在「**包名或地址**」输入框里，粘贴下面这行地址：
 
 ```text
-https://github.com/oOMickey/dsh-mindwrite/releases/download/v0.8.10/dsh-mindwrite-0.8.10.tgz
+https://github.com/not-average-joe/dsh-mindwrite/releases/download/v0.8.12/dsh-mindwrite-0.8.12.tgz
 ```
 
 3. 点击「**安装**」，装好后点「**启用**」，再按提示「**重新加载**」。
@@ -35,26 +35,26 @@ https://github.com/oOMickey/dsh-mindwrite/releases/download/v0.8.10/dsh-mindwrit
 
 ### 第二步：在会话里打开
 
-打开一个**已绑定工作区文件夹**的会话，在**右侧边栏**找到「**导图写作**」。保存和导出前，请把会话权限设为「**工作区内修改**」。
+打开一个**已绑定工作区文件夹**的会话，从**右侧边栏**或会话顶栏开关打开「**导图写作**」；也可从空白会话入口、文件树右键、内置文档预览顶栏、输入框上方文稿条或 `/mindwrite` 命令一键打开或导入。保存和导出前，请把会话权限设为「**工作区内修改**」。
 
 ### 连不上 GitHub？用离线安装包
 
-1. 用浏览器打开 [v0.8.10 发布页](https://github.com/oOMickey/dsh-mindwrite/releases/tag/v0.8.10)，下载 `dsh-mindwrite-0.8.10.tgz`。**不要解压这个压缩包。**
-2. 记下它的完整保存路径，例如 `D:\Downloads\dsh-mindwrite-0.8.10.tgz`。
+1. 用浏览器打开 [v0.8.12 发布页](https://github.com/not-average-joe/dsh-mindwrite/releases/tag/v0.8.12)，下载 `dsh-mindwrite-0.8.12.tgz`。**不要解压这个压缩包。**
+2. 记下它的完整保存路径，例如 `D:\Downloads\dsh-mindwrite-0.8.12.tgz`。
 3. 在 DSH「**插件 → 添加插件**」的「**包名或地址**」里粘贴这个完整路径。
    - 提示：Windows 右键「复制文件地址」会自动带上首尾双引号，**粘贴后请删掉前后的双引号**。
 4. 点击「**安装**」、启用并重新加载。
 
 ## 六步上手：从旧稿到正式稿
 
-1. **建稿并选文种**：空稿有四个入口：让 AI 起草骨架、自己写第一章、粘贴提纲、导入旧稿。导入 Word 或 Markdown 能识别带编号的标题并生成导入报告；文稿类型优先按标题里的文种词判断，也可在顶栏直接改，或先预览编号和版式再切换。
-2. **整理章节**：导图章卡显示正文摘要，双击可改标题和正文；拖动节点会自动吸附到最近位置，多选后右键可批量操作，删除不弹确认框且可撤销。导图和大纲可一键显示到指定层级，收起分支标出待审和已选数量，全文始终显示完整文稿。任何宽度下，鼠标左键拖导图空白处都是**框选**，按住空格拖或右键拖平移；触屏和笔拖空白处平移，多选用「按章勾选」。
+1. **建稿并选文种**：空稿有四个入口：让 AI 起草骨架、自己写第一章、粘贴提纲、导入旧稿。导入 Word 或 Markdown 默认「原稿导入」，保留原标题与编号写法、完全可编辑并按原写法续编，跳号时提示并可一键重排，也可单向转为「智能整理」（识别带编号标题并生成导入报告）。文稿类型优先按标题文种词判断，可在顶栏直接改，或先预览编号和版式再切换。
+2. **整理章节**：导图采用直角折线连线，章卡显示正文摘要，双击可改标题和正文；导图与大纲的编号标签按层级以品牌蓝递进显示。拖动节点自动吸附到最近位置，多选后右键批量操作，删除免确认且可撤销。导图和大纲可一键显示到指定层级（80 节点以上首开默认先展开一级章），收起分支标出待审和已选数量，全文始终显示完整文稿。任何宽度下，鼠标左键拖导图空白处都是**框选**，按住空格拖或右键拖平移；触屏和笔拖空白处平移，多选用「按章勾选」。
 3. **粘贴材料到章节**：在大纲或导图选章后按 `Ctrl+V`，纯文本接到章末，带层级的材料可建成新小节；在全文选定段落后粘贴，会插在该段后面。底部提示条可切换放法或一次撤销，目标已有待审建议时会先提醒。
-4. **让 AI 改一段或几节**：三视图选法一致——单击换选（只留当前这一项），`Ctrl`（macOS 用 `⌘`）点击增减，`Shift` 点击连续选取，全文里也可只选一个自然段；空白处单击、拖空框或平移不会清空选区，清空请按 `Esc` 或点「清除」。选什么就处理什么。并排时，选中项引用到左侧 DSH 对话，六个写作动作（对所有文稿类型均显示）在输入框正上方，点了直接发送，连同已写的补充一起，也可「就此提问」作只读参考。全屏时由底部统一 AI 面板完成选范围、写要求（预设点了直接开始）、生成（带计时和「取消」）、审阅与小结。论文和研究报告配有专门的 AI 写作指引。
+4. **让 AI 改一段或几节**：三视图选法一致——单击换选（只留当前这一项），`Ctrl`（macOS 用 `⌘`）点击增减，`Shift` 点击连续选取，全文也可单选自然段；空白单击、拖空框或平移不清空，清空按 `Esc` 或点「清除」。选什么就处理什么：AI 可在选区范围内改写，也可拆分、合并、移动和删除节点并显示创建动画，结构改动全部进待审、整组处理；AI 读取范围自动适配（常规稿读全文、超长稿读提纲与邻章），写入仍限选区。并排时六个写作动作（所有文稿类型均显示）在输入框正上方，点了连同已写补充直接发送，也可「就此提问」；全屏时由底部统一 AI 面板完成选范围、写要求（预设点了直接开始）、生成（带计时和「取消」）、审阅与小结。论文和研究报告配有专门的 AI 写作指引。
 5. **在全文里审稿**：删改直接标在全文原位置，改动了引文、数字或单位时会提示核对；切到「成稿预览」可看采用后的读法。底部可逐条采用、原位「修改后采用」或不要，也能按章采用或放弃，采用后均可撤销；还要继续改时，点待审段落或「继续改」续改同一条建议。全文里也可双击标题或段落直接原位修改，回车保存。
-6. **检查并导出正式稿**：导出前可检查空缺正文、编号和悬空引用，有待审建议时会提醒。**导出只含已采用的正式正文**，支持 Word、Markdown，以及「更多 → 修订对照表」生成的三列对照 Word（原文、新文、修改说明）。
+6. **检查并导出正式稿**：导出前可检查空缺正文、编号和悬空引用，有待审建议时会提醒。**导出只含已采用的正式正文**，导出面板提供五张卡片：Word、PDF、Markdown、三列修订对照表和复制纯文本。原稿导入后默认按原稿格式另存新 Word（支持净稿与原生修订稿，退回插件版式之处逐处列出）；PDF 通过宿主接口按 Word 版式导出。
 
-v0.8.10 的详细变化见 [发布说明](https://github.com/oOMickey/dsh-mindwrite/releases/tag/v0.8.10) 与 [更新日志](https://github.com/oOMickey/dsh-mindwrite/blob/main/CHANGELOG.md)。
+v0.8.12 的详细变化见 [发布说明](https://github.com/not-average-joe/dsh-mindwrite/releases/tag/v0.8.12) 与 [更新日志](https://github.com/not-average-joe/dsh-mindwrite/blob/main/CHANGELOG.md)。
 
 ## 界面预览
 
@@ -75,16 +75,16 @@ v0.8.10 的详细变化见 [发布说明](https://github.com/oOMickey/dsh-mindwr
 | 方案计划 | 中文层级 | 一、示例标题 /（一）/ 1. /（1） |
 | 讲话稿 / 普通文章 | 不编号 | 示例章节 / 这是示例正文 |
 | 通知 | 中文层级 | 一、示例标题 /（一）/ 1. /（1） |
-| 制度 / 管理办法 | 章条编号 | 第一章 示例章节 / 第一条 |
+| 制度 / 规范 | 章条编号 | 第一章 示例章节 / 第一条 |
 
 ## 隐私说明与已知限制
 
 > [!NOTE]
-> **隐私与模型可见范围**：导图写作插件自身**没有遥测**，不会向外上报数据；AI 请求由 DSH 发出。选区只限定允许改写的块，但 DSH 配置的模型仍可能读到整份导图及正文。
+> **隐私与模型可见范围**：导图写作插件自身**没有遥测**，不会向外上报数据；AI 请求由 DSH 发出。AI 读取范围自动适配：一般长度文稿模型可能读到全文，超长稿读提纲、相邻章节与指定参考；允许改写的范围仍仅限选区。
 
 - **并发保存**：DSH `0.2.2-rc.3` 在最后一次版本检查与文件替换之间仍存在极短窗口。如果另一款软件同时保存同一份文稿，外部改动可能被覆盖；即便写后校验通过，也可能没有告警。请不要在两个编辑器里同时保存同一份文稿。
-- **Word 导入范围**：导入时会按「接受原稿全部修订」处理。简单表格会按行转成「列名：值」；复杂表格的原始数据会保存在写作说明里。图片、脚注、批注和复杂表格排版不会还原，**请务必保留原始 Word 文件**。
-- **Word 导出排版**：在 Word 和 WPS 里的实际分页取决于本机字体。Windows 下的字体和换行效果仍在实机核对中，有固定格式要求时（如学校或单位模板），可在 Word 或 WPS 里套用模板微调。
+- **Word 导入与写回**：原稿导入并写回另存时，保留原稿大部分格式、图片、脚注、批注、分节和未改动的表格；修改表格文字或复杂结构变化处会退回插件版式，并在导出结果中逐处列出。通过浏览器手动上传的 Word 写回时需重选原文件。仍建议保留原始 Word 文件；Windows 版 Word 和 WPS 的分页、字体替代和修订气球仍在实机核对中。
+- **超长稿性能**：约 250 节点以上全部展开后，切换视图与展开大纲仍有卡顿；首次打开默认先展示一级章以减轻压力。
 - **Windows 显示与交互**：Windows 上的显示比例、中文输入法选词窗口和「更多」等小图标还在实机核对中。
 
 ## 备份与恢复
@@ -100,7 +100,7 @@ v0.8.10 的详细变化见 [发布说明](https://github.com/oOMickey/dsh-mindwr
 1. 关闭正在写入的会话，先复制一份当前工作区留底。
 2. 用主稿回执里的文件标识（`fileKey`）和 `SHA-256`，在 `.mindwrite/backups/` 中找到首次覆盖前的副本，核对摘要后复制回原文稿路径。
 3. 如需恢复到首次采用建议前的状态，请按回执里的配对记录，同时还原主稿和对应的待审建议队列。
-4. 详细操作步骤与不同版本的回执命名说明，见 [版本记录与恢复说明](https://github.com/oOMickey/dsh-mindwrite/blob/main/CHANGELOG.md)。
+4. 详细操作步骤与不同版本的回执命名说明，见 [版本记录与恢复说明](https://github.com/not-average-joe/dsh-mindwrite/blob/main/CHANGELOG.md)。
 
 </details>
 
@@ -110,7 +110,7 @@ v0.8.10 的详细变化见 [发布说明](https://github.com/oOMickey/dsh-mindwr
 先确认粘贴的是以 `.tgz` 结尾的压缩包地址，而不是 GitHub 仓库主页地址。如果网络连不上 GitHub，请改用上文的「离线安装包」步骤；在 Windows 下粘贴本地路径时，记得去掉首尾双引号。
 
 **2. 装好后找不到入口，或者保存不了？**
-请确认当前会话已经绑定了工作区文件夹，然后在界面**右侧边栏**打开「导图写作」。保存和导出前，需要将当前会话权限设为「工作区内修改」。
+请确认当前会话已经绑定了工作区文件夹，然后在界面**右侧边栏**或顶栏开关打开「导图写作」。保存和导出前，需要将当前会话权限设为「工作区内修改」。
 
 **3. 导出 Word 需要另外安装依赖吗？**
 不需要，Word 导入导出组件已经打包在安装包里。如果导出后的分页与你要用的模板略有差异，在 Word 或 WPS 里直接套用模板即可。
@@ -132,11 +132,11 @@ npm run build
 npm pack
 ```
 
-自动化测试在维护者本地运行，公开仓库不包含测试目录。打包后在隔离的 DSH 配置中试装的方法，见 [贡献指南](https://github.com/oOMickey/dsh-mindwrite/blob/main/CONTRIBUTING.md)。
+自动化测试在维护者本地运行，公开仓库不包含测试目录。打包后在隔离的 DSH 配置中试装的方法，见 [贡献指南](https://github.com/not-average-joe/dsh-mindwrite/blob/main/CONTRIBUTING.md)。
 
 </details>
 
 ## 版本记录与许可证
 
-- 更新历史与备份恢复指引：[CHANGELOG.md](https://github.com/oOMickey/dsh-mindwrite/blob/main/CHANGELOG.md) · [GitHub Releases](https://github.com/oOMickey/dsh-mindwrite/releases)
+- 更新历史与备份恢复指引：[CHANGELOG.md](https://github.com/not-average-joe/dsh-mindwrite/blob/main/CHANGELOG.md) · [GitHub Releases](https://github.com/not-average-joe/dsh-mindwrite/releases)
 - 本插件采用 [MIT 许可证](LICENSE)，随包第三方开源声明见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

@@ -1,7 +1,7 @@
 import { breakpoints, printLayout, styleTokens } from '../../style-tokens.ts';
 import { margins } from '../../document-profile.ts';
 import React, { useMemo, useEffect, useLayoutEffect, useState, useRef } from 'react';
-import { reviewIndex, displayedReviews } from '../review-selection.ts';
+import { reviewIndex, displayedReviews, type ReviewPlace } from '../review-selection.ts';
 import { InlineProposal, usePaperReview } from './AiReview.tsx';
 import { PaperHover } from './PaperHover.tsx';
 import { PaperTextEditor } from './InlineEditor.tsx';
@@ -12,6 +12,9 @@ import {
   type PreviewParagraph,
   type PaperDiffCache,
 } from '../paper-projection.ts';
+import { CreatingChildren } from './CreatingChildren.tsx';
+import { MoveDestination } from './MoveDestination.tsx';
+import { markStructurePaper, withCreatingSection } from '../structure-reading.ts';
 import { paperRun } from '../paper-run.ts';
 import { usePageLayout } from '../hooks/usePageLayout.ts';
 import type { useBlockQuotes } from '../hooks/useBlockQuotes.ts';
@@ -61,6 +64,7 @@ function PaperScopeLabel({ value, spans }: { value: string; spans: PreviewParagr
 }
 
 type PaperInteraction = React.HTMLAttributes<HTMLParagraphElement> & {
+  'data-original-table'?: string;
   'data-quote-hint': string;
   'data-state'?: string;
   'data-scope-mark'?: ReturnType<typeof scopeMark>;
@@ -73,6 +77,7 @@ function PageParagraph({
   interaction,
   editor: c,
 }: WithEditor & { paragraph: PreviewParagraph; interaction?: PaperInteraction }) {
+  if (p.creating) return <CreatingChildren language={c.language} />;
   const place = p.review,
     versions = p.versions ?? [];
   const ink = p.spans.map((span, i) => {
@@ -99,8 +104,12 @@ function PageParagraph({
       data-node-id={p.id}
       data-paragraph={p.paragraph}
       data-reading-body={!!p.bodyOrdinal || undefined}
+      tabIndex={p.structure && p.kind === 'heading' ? -1 : undefined}
       {...interaction}
       data-review-key={place?.item.key}
+      data-structure-kind={p.structure?.kind}
+      data-group-start={p.structure?.first || undefined}
+      data-group-end={p.structure?.last || undefined}
       data-kind={p.kind}
       data-depth={p.depth}
       data-indent={p.indent}
@@ -108,6 +117,22 @@ function PageParagraph({
       data-deleted={p.deleted || undefined}
       data-joins-next={p.joinsNext || undefined}
     >
+      {interaction?.['data-original-table'] && (
+        <span
+          className="mw-original-table-label"
+          data-label={c.t('originalTable')}
+          aria-hidden="true"
+        />
+      )}
+      {(p.structure?.badge || p.structure?.previous) && (
+        <span className="mw-structure-paper-caption">
+          {p.structure.badge && <small className="mw-structure-badge">{p.structure.badge}</small>}
+          {p.structure.badge && p.structure.kind === 'origin' && (
+            <MoveDestination editor={c} origin={p.id} />
+          )}
+          {p.structure.previous && <small>{p.structure.previous}</small>}
+        </span>
+      )}
       {interaction?.['data-writing-label'] && (
         <span className="mw-paper-writing-label">
           {interaction['data-state'] === 'applied' && <Icon name="check" />}
@@ -148,7 +173,7 @@ function PageParagraph({
           )}
         </span>
       )}
-      {place ? (
+      {place || p.structure ? (
         <span className="mw-paper-ink">
           {ink}
           {p.deleted && <span className="mw-deleted-word">{c.t('deletedPaperText')}</span>}
@@ -160,7 +185,7 @@ function PageParagraph({
   );
 }
 const emptyPaper: PreviewParagraph[] = [];
-const noReviews = new Map();
+const noReviews = new Map<string, ReviewPlace[]>();
 const quoteKey = (nodeId: string, paragraph?: number) => itemKey({ nodeId, paragraph });
 type QuoteProps = WithEditor & { quotes: ReturnType<typeof useBlockQuotes> };
 export function FullTextView({
@@ -192,8 +217,19 @@ export function FullTextView({
     const id = p.id;
     const paragraph = p.bodyOrdinal;
     const place = p.review;
+    const table =
+      !place &&
+      !!paragraph &&
+      c.originalTableText(id) &&
+      c.originalTableText(
+        id,
+        p.spans
+          .map((span) => span.text)
+          .join('')
+          .slice(p.bodyOffset ?? 0),
+      );
     const key = place?.item.key ?? quoteKey(id, paragraph);
-    const stop = place?.item.key ?? quoteKey(id, p.bodyOrdinal);
+    const stop = key;
     const first = !stops.has(stop);
     stops.add(stop);
     const owners = c.targets.byNode.get(id);
@@ -267,6 +303,7 @@ export function FullTextView({
     }
     return {
       'data-fragment': fragment,
+      'data-original-table': table ? c.t('originalTable') : undefined,
       'data-body-ordinal': place ? undefined : paragraph,
       'data-paste-after': place ? undefined : (p.bodyOrdinal ?? 0),
       role: 'button',
@@ -274,6 +311,7 @@ export function FullTextView({
       'aria-label': [
         c.labels.get(id) ?? place?.item.entry.title ?? id,
         paragraph && c.t('paragraphNumber').replace('{n}', String(paragraph)),
+        table && c.t('originalTable'),
         mark === 'reference' && c.t('scopeRead'),
         state === 'pending' && c.t('reviewState'),
         state === 'processing' && c.t('busyState'),
@@ -282,7 +320,7 @@ export function FullTextView({
         .filter(Boolean)
         .join(' · '),
       'aria-pressed': place ? undefined : active,
-      title: place ? hint : undefined,
+      title: place ? hint : table ? c.t('originalTableEditHint') : undefined,
       'data-quote-hint': hint,
       'data-quoted': active,
       'data-scope-mark': state || reviewing || c.locked ? undefined : mark,
@@ -364,13 +402,26 @@ export function FullTextView({
       : noReviews;
   }, [c.progress, c.previewSection, c.locked, c.rows]);
   const cache = useMemo<PaperDiffCache>(() => new Map(), [c.snapshot?.token]);
+  // Single-field title proposals retain their editable, versioned paper comparison.
+  const structure = c.review.current?.entry.field === 'structure' ? c.structurePreview : undefined;
   const work = useMemo(() => {
     if (!c.snapshot) return;
+    // A structure receipt is rendered from its whole patch, including its former locations.
+    // Leave other field suggestions on their normal paper review path.
+    const displayed = reviewing ? c.review.displayed : preview;
+    const fields = structure
+      ? new Map(
+          [...displayed].map(
+            ([id, places]) =>
+              [id, places.filter((p) => p.item.entry.field !== 'structure')] as const,
+          ),
+        )
+      : displayed;
     const plan = projectPaper(
-      c.snapshot.root,
+      structure?.adoptedRoot ?? c.snapshot.root,
       c.profile,
       c.articleTitle,
-      reviewing ? c.review.displayed : preview,
+      fields,
       c.locked ? 'markup' : c.paperMode,
       reviewing || !!preview.size,
     );
@@ -379,11 +430,13 @@ export function FullTextView({
     return { iterator, initial };
   }, [
     c.snapshot?.root,
+    structure,
     c.scheme,
     c.articleTitle,
     c.profile.type,
     c.profile.matchPosition,
     c.profile.prefixes,
+    c.profile.originalNumbering,
     c.review.displayed,
     preview,
     c.locked,
@@ -403,20 +456,26 @@ export function FullTextView({
     timer = setTimeout(run, 0);
     return () => clearTimeout(timer);
   }, [work]);
-  const paragraphs = work?.initial.done
+  const formatted = work?.initial.done
     ? work.initial.value
     : finished && finished.work === work
       ? finished.paragraphs
       : emptyPaper;
+  const paragraphs = useMemo(() => {
+    if (c.creatingParentId) return withCreatingSection(formatted, c.creatingParentId);
+    if (structure && c.paperMode === 'markup')
+      return markStructurePaper(formatted, structure, c.numbers, c.language);
+    return formatted;
+  }, [formatted, c.creatingParentId, structure, c.paperMode, c.numbers, c.language]);
   const current = c.review.current;
   const paperOrder = useMemo(
     () =>
       uniqueItems(
         paragraphs
-          .filter((p) => !p.review)
+          .filter((p) => !p.review && !p.creating && !structure?.marks.has(p.id))
           .map((p) => ({ nodeId: p.id, paragraph: p.bodyOrdinal })),
       ),
-    [paragraphs, c.profile.legacy],
+    [paragraphs, c.profile.legacy, structure],
   );
   const reflow = c.navigation.editorWidth < breakpoints.panel;
   const layout = usePageLayout(paragraphs, c.fontSize, !reflow, c.pageStyle);
@@ -424,6 +483,7 @@ export function FullTextView({
   const font = {
     '--mw-print-size': `${c.pageStyle === 'standard' ? printLayout.standard.bodyPt : c.fontSize}pt`,
     '--mw-print-right': `${right}mm`,
+    '--mw-print-left': `${left}mm`,
     '--mw-print-padding': `${top}mm ${right}mm ${bottom}mm ${left}mm`,
     '--mw-measure-width': `${printLayout.widthMm - left - right}mm`,
     '--mw-footer-bottom': `${footer}mm`,
@@ -443,7 +503,14 @@ export function FullTextView({
       c.inlineEdit && c.snapshot
         ? numberedTitles(c.snapshot.root, c.profile).get(c.inlineEdit.id)
         : undefined,
-    [c.inlineEdit?.id, c.snapshot?.root, c.scheme, c.profile.matchPosition, c.profile.prefixes],
+    [
+      c.inlineEdit?.id,
+      c.snapshot?.root,
+      c.scheme,
+      c.profile.matchPosition,
+      c.profile.prefixes,
+      c.profile.originalNumbering,
+    ],
   );
   let placed = false,
     placedReview = false;
@@ -499,7 +566,8 @@ export function FullTextView({
         </div>
       );
     }
-    const interaction = interact(p, fragment);
+    const interaction =
+      p.creating || structure?.marks.has(p.id) ? undefined : interact(p, fragment);
     return <PageParagraph key={i} paragraph={p} interaction={interaction} editor={c} />;
   }
   // Navigation to an ordinary pending item changes only its fragments' selected state.
@@ -524,12 +592,14 @@ export function FullTextView({
       reviewing,
       c.activeIds,
       c.nodeStatusKey,
+      c.originalTableText,
+      structure,
       c.conflicts,
     ],
   );
   const templates = useMemo(
-    () => paragraphs.map((p, i) => <PageParagraph key={i} paragraph={p} editor={c} />),
-    [paragraphs, c.language],
+    () => layout.templates.map((p, i) => <PageParagraph key={i} paragraph={p} editor={c} />),
+    [layout.templates, c.language],
   );
   useLayoutEffect(() => {
     const port = layout.viewport.current;
@@ -541,7 +611,10 @@ export function FullTextView({
     if (c.review.locate && !c.inlineEdit) {
       const box = port.getBoundingClientRect();
       let anchor: HTMLElement | undefined = parts[0];
-      if (!anchor && (current.entry.field === 'note' || current.reason)) {
+      if (
+        !anchor &&
+        (current.entry.field === 'note' || current.entry.field === 'structure' || current.reason)
+      ) {
         const paper = Array.from(port.querySelectorAll<HTMLElement>('article p[data-node-id]'));
         anchor = paper.find((p) => p.dataset.nodeId === current.entry.id);
         const last = paper.at(-1);
@@ -556,6 +629,18 @@ export function FullTextView({
     }
     return () => parts.forEach((p) => p.removeAttribute('aria-current'));
   }, [current?.key, c.review.locate, layout.pages, paragraphs, reflow, layout.scale, c.drawer]);
+  useLayoutEffect(() => {
+    const place = c.exportLocation;
+    const port = layout.viewport.current;
+    if (!place || !port) return;
+    const selector = `article p[data-node-id="${CSS.escape(place.nodeId)}"]`;
+    const paragraph = place.paragraph ? `[data-body-ordinal="${place.paragraph}"]` : '';
+    const target = port.querySelector<HTMLElement>(selector + paragraph);
+    if (!target) return;
+    target.scrollIntoView({ block: 'nearest' });
+    target.focus({ preventScroll: true });
+    c.setExportLocation(undefined);
+  }, [c.exportLocation, layout.pages, paragraphs, reflow]);
   const lastEdit = useRef<typeof c.inlineEdit>(undefined);
   useLayoutEffect(() => {
     const previous = lastEdit.current;

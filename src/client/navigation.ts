@@ -45,16 +45,26 @@ export function projectTree(
   root: MindNode,
   chapterId: string | undefined,
   folds: ReadonlyMap<string, boolean>,
+  review?: ReadonlyMap<string, { kind: string }>,
+  overview?: ReadonlySet<string>,
 ): MindNode {
+  if (!chapterId && !folds.size && !overview?.size) return root;
+  function changed(node: MindNode): boolean {
+    const mark = review?.get(node.id);
+    return (!!mark && mark.kind !== 'renumber') || node.children.some(changed);
+  }
   function walk(node: MindNode, depth: number, focused: boolean): MindNode {
-    const current = focused || node.id === chapterId;
+    const reviewed = depth === 1 && !!review && changed(node);
+    const current = focused || node.id === chapterId || reviewed;
     const collapsed =
-      depth === 1 && chapterId && !current ? true : (folds.get(node.id) ?? node.collapsed);
-    return {
-      ...node,
-      collapsed: !!collapsed,
-      children: node.children.map((child) => walk(child, depth + 1, current)),
-    };
+      depth === 1 && chapterId && !current
+        ? true
+        : (folds.get(node.id) ?? ((!reviewed && overview?.has(node.id)) || node.collapsed));
+    const children = node.children.map((child) => walk(child, depth + 1, current));
+    return !!collapsed === node.collapsed &&
+      children.every((child, i) => child === node.children[i])
+      ? node
+      : { ...node, collapsed: !!collapsed, children };
   }
   return walk(root, 0, false);
 }

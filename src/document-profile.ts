@@ -14,13 +14,43 @@ export const numberingSchemes = ['official', 'heading', 'decimal', 'none'] as co
 export type DocumentType = (typeof documentTypes)[number];
 export const isResearchType = (type: DocumentType) => type === 'thesis' || type === 'report';
 export type Numbering = (typeof numberingSchemes)[number];
+export type ImportMode = 'original' | 'smart';
+export type WordAlphabet = 'upperLetter' | 'lowerLetter' | 'upperRoman' | 'lowerRoman';
+export interface WordOrdinalStyle {
+  format: WordAlphabet | 'decimalZero';
+  before: string;
+  after: string;
+}
+export interface OriginalNumbering {
+  /** Tokens outside the archived importNumbering grammar belong only to source mode. */
+  prefixes?: Record<string, string>;
+  wordStyles?: Record<number, WordOrdinalStyle>;
+  /** First observed numbered heading at each depth, including the author's separator. */
+  levels: string[];
+  irregular?: string;
+  continuousArticles?: boolean;
+}
+export interface SourceFile {
+  path: string;
+  sha256: string;
+  location: 'workspace' | 'upload';
+}
 export type TitleNumbering =
-  Numbering | { scheme: Numbering; matchPosition: boolean; prefixes?: Record<string, string> };
+  | Numbering
+  | {
+      scheme: Numbering;
+      matchPosition: boolean;
+      prefixes?: Record<string, string>;
+      originalNumbering?: OriginalNumbering;
+    };
 export type PageStyle = 'official' | 'standard';
 export const margins = printLayout.margin;
 export interface ProfileFields {
   documentType?: string;
   numberingScheme?: string;
+  originalNumbering?: OriginalNumbering;
+  sourceFile?: SourceFile;
+  originalMapDigest?: string;
 }
 export const presets = {
   regulation: { scheme: 'official', layout: 'official', zh: '制度', en: 'Regulation' },
@@ -60,8 +90,12 @@ export function profileFor(
   fields: ProfileFields & { importReport?: { source: string }; importNumbering?: ImportNumbering },
   legacyScheme: Numbering = 'official',
 ) {
-  const type = documentTypes.find((t) => t === fields.documentType);
-  const override = numberingSchemes.find((s) => s === fields.numberingScheme);
+  const type = fields.originalNumbering
+    ? 'article'
+    : documentTypes.find((t) => t === fields.documentType);
+  const override = fields.originalNumbering
+    ? 'none'
+    : numberingSchemes.find((s) => s === fields.numberingScheme);
   const legacy = !type && !override;
   const resolved = type ?? (legacy ? 'regulation' : 'article');
   return {
@@ -70,6 +104,7 @@ export function profileFor(
     scheme: override ?? (legacy ? legacyScheme : presets[resolved].scheme),
     matchPosition: !override || fields.importReport?.source === 'docx',
     ...(fields.importNumbering?.prefixes && { prefixes: fields.importNumbering.prefixes }),
+    ...(fields.originalNumbering && { originalNumbering: fields.originalNumbering }),
     layout: presets[resolved].layout,
   };
 }

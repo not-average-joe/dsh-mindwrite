@@ -1,11 +1,24 @@
 import { proseLead, sentenceTitle, shortHeading } from './heading-text.ts';
 import type { InputParagraph } from './import.ts';
 import type { ImportNumbering, ImportReport } from './metadata.ts';
-import { namedImportType, presets, type DocumentType, type Numbering } from './document-profile.ts';
+import {
+  namedImportType,
+  presets,
+  type DocumentType,
+  type Numbering,
+  type WordOrdinalStyle,
+} from './document-profile.ts';
 import { flatten, type MindNode } from './model.ts';
-import { readMarker, parseNumber, isMarkerQuantity, type ImportMarker } from './numbering.ts';
+import {
+  readMarker,
+  readOriginalMarker,
+  parseNumber,
+  isMarkerQuantity,
+  type ImportMarker,
+} from './numbering.ts';
 
 export interface NativeList {
+  wordStyle?: WordOrdinalStyle;
   numId: string;
   level: number;
   label: string;
@@ -104,20 +117,19 @@ function markerValue(label: string) {
     .replace(/[零〇一二三四五六七八九十百千万亿两]+/gu, (n) => '中' + parseNumber(n));
 }
 
-function scan(p: InputParagraph, index: number): ClassifiedParagraph {
+function scan(p: InputParagraph, index: number, original: boolean): ClassifiedParagraph {
   const evidence = p.table ? 'table' : p.literal ? 'literal' : 'plain';
+  const read = original ? readOriginalMarker : readMarker;
   // A marked inline Word clause can put a number run immediately before another digit.
   const typed =
-    evidence === 'plain'
-      ? readMarker(p.inlineBody && p.numberRun ? p.numberRun : p.text)
-      : undefined;
+    evidence === 'plain' ? read(p.inlineBody && p.numberRun ? p.numberRun : p.text) : undefined;
   let shape = typed && titleShape(typed, p.text);
   const authorMarker = !p.numberRun && shape !== 'quantity' ? typed : undefined;
   const native = p.nativeList;
   if (!native) return { ...p, index, evidence, marker: typed, authorMarker, shape };
   const authorQuantity = !p.numberRun && shape === 'quantity';
   const marker =
-    p.inlineBody && typed ? typed : evidence === 'plain' ? readMarker(native.label) : undefined;
+    p.inlineBody && typed ? typed : evidence === 'plain' ? read(native.label) : undefined;
   // A quantity belongs to the author's title even when Word puts an automatic label before it.
   if (!typed || shape === 'quantity') shape = titleShape(undefined, p.text);
   const written = authorMarker ?? (p.numberRun ? typed : undefined);
@@ -328,9 +340,13 @@ function documentPathParent(
 }
 
 /** Resolve weak markers against source paragraphs before allocating any manuscript nodes. */
-export function classifyImportParagraphs(input: InputParagraph[], source: ImportReport['source']) {
+export function classifyImportParagraphs(
+  input: InputParagraph[],
+  source: ImportReport['source'],
+  original = false,
+) {
   const rows = input
-    .map((p, i) => scan(p, i + 1))
+    .map((p, i) => scan(p, i + 1, original))
     .filter((p) => p.text.trim() || p.nativeList || (source === 'markdown' && p.literal));
   // An unspaced chapter heading can open an otherwise unstyled chapter/article pair.
   const chapters = new Set<ClassifiedParagraph>();
@@ -351,11 +367,15 @@ export function classifyImportParagraphs(input: InputParagraph[], source: Import
     }
     if (p.heading || m) nextMarker = m;
   }
-  const titles = documentTitles(
-    rows,
-    source,
-    rows.findIndex((p) => chapters.has(p)),
-  );
+  const peerHeadings =
+    original && source === 'markdown' && rows.filter((p) => p.heading === 1).length > 1;
+  const titles = peerHeadings
+    ? []
+    : documentTitles(
+        rows,
+        source,
+        rows.findIndex((p) => chapters.has(p)),
+      );
   for (const p of titles) p.evidence = 'document-title';
   const firstHeading = rows.find((p) => p.heading && p.evidence !== 'document-title')?.heading;
   const base = source === 'docx' || titles.length ? 1 : Math.max(0, (firstHeading ?? 1) - 1);
@@ -462,6 +482,18 @@ export function classifyImportParagraphs(input: InputParagraph[], source: Import
       p.evidence = 'official';
     } else if (!native && m) {
       p.evidence = handwrittenEvidence(p, m, open, following.get(p));
+      if (
+        original &&
+        p.shape === 'short' &&
+        (p.evidence === 'list' || p.evidence === 'ambiguous')
+      ) {
+        const prior = open[m.level];
+        if (
+          following.get(p)?.peer ||
+          (prior?.shape === 'short' && prior.marker?.family === m.family)
+        )
+          p.evidence = 'siblings';
+      }
       if (p.evidence === 'parent-path' || p.evidence === 'child-path' || p.evidence === 'siblings')
         p.level = m.level;
     }

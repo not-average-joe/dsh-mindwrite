@@ -48,7 +48,11 @@ export function isReferenceQuote(quote: Pick<BlockQuote, 'text' | 'code'>) {
 }
 
 type QuoteProfile =
-  boolean | Pick<ReturnType<typeof profileFor>, 'legacy' | 'matchPosition' | 'prefixes'>;
+  | boolean
+  | Pick<
+      ReturnType<typeof profileFor>,
+      'legacy' | 'matchPosition' | 'prefixes' | 'originalNumbering'
+    >;
 
 function quoteSummary(
   root: MindNode,
@@ -60,7 +64,10 @@ function quoteSummary(
   const node = find(root, nodeId);
   const legacy = typeof profile === 'boolean' ? profile : profile.legacy;
   const titles = numberedTitles(root, {
-    ...(typeof profile === 'object' && { prefixes: profile.prefixes }),
+    ...(typeof profile === 'object' && {
+      prefixes: profile.prefixes,
+      originalNumbering: profile.originalNumbering,
+    }),
     scheme,
     matchPosition: typeof profile === 'boolean' ? legacy : profile.matchPosition,
   });
@@ -74,7 +81,7 @@ function quoteSummary(
         ? '序言'
         : (positional ? scopeNumber(root, titles, nodeId, scheme) : entry.prefix.trim()) ||
           embedded ||
-          (positional
+          (positional && !(typeof profile === 'object' && profile.originalNumbering)
             ? entry.path
                 .map(
                   (ordinal, depth) =>
@@ -168,7 +175,11 @@ export function makeScopeQuote(
       title: summary.title,
       detail: [
         label,
-        item.readOnly ? '仅供参考' : '仅改正文，采用后写入',
+        item.readOnly
+          ? '仅供参考'
+          : item.paragraph
+            ? '仅改所选段落，采用后写入'
+            : '范围内可改文字和结构，采用后写入',
         summary.detail !== summary.body && summary.detail,
         item.paragraph && summary.body,
         stats.folded && `${stats.folded} 节已折叠`,

@@ -1,3 +1,4 @@
+import { StructureHistory, type StructureHistoryFile } from './structure-history.ts';
 import { z } from 'zod';
 import {
   changedDraft,
@@ -8,9 +9,12 @@ import {
   updatedSuggestion,
   verifyOriginal,
 } from './continuation.ts';
-import { checkParagraphChange, paragraphSelection } from './paragraphs.ts';
+import { checkParagraphChange, naturalParagraphs, paragraphSelection } from './paragraphs.ts';
 import { planPaste, type PasteCommand, type PasteTarget, type PasteReceipt } from './paste-tree.ts';
 import type { ProfileFields, DocumentType, Numbering } from './document-profile.ts';
+import { profileFor } from './document-profile.ts';
+import { numberedTitles, readMarker } from './numbering.ts';
+import { analyzeImportNumbering, type ImportParagraphEvidence } from './import-numbering.ts';
 import { ProgressiveGeneration } from './progressive.ts';
 import { importNumberingSchema, type ImportNumbering, type ImportReport } from './metadata.ts';
 import { createHash } from 'node:crypto';
@@ -25,6 +29,10 @@ import {
 } from './history.ts';
 import {
   adoptionOperations,
+  applyStructure,
+  structureEffects,
+  type StructureEffect,
+  structureOverlaps,
   planBulkReview,
   type BulkTarget,
   type ReviewProgress,
@@ -57,6 +65,7 @@ import {
   type BackupCopy,
   type BackupReceipt,
   type DeletionReceipt,
+  type History,
   type MindDocument,
   type MindNode,
   validateRoot,
@@ -65,9 +74,19 @@ import {
   type Scope,
 } from './model.ts';
 
+const renumberStepId = 'original-renumber';
+const isRenumberStep = (h: History) => h.id === renumberStepId && h.patch?.changes.length === 0;
+
 export type Commit = (text: string, check?: () => void, signal?: AbortSignal) => Promise<void>;
 export type ReviewFileKind =
-  'review-state' | 'withheld' | 'deferred' | 'paragraph-suggestions' | 'paragraph-deferred';
+  | 'review-state'
+  | 'withheld'
+  | 'deferred'
+  | 'paragraph-suggestions'
+  | 'paragraph-deferred'
+  | 'structure-suggestions'
+  | 'structure-deferred'
+  | StructureHistoryFile;
 export interface BackupDisk {
   workspacePath?(key: string, sessionId: string): Promise<string>;
   identity?(name: string, sessionId: string): Promise<string | undefined>;
@@ -100,6 +119,7 @@ export interface KnownReviews {
 export interface Snapshot extends Version {
   document: MindDocument;
   text: string;
+  structureRedo?: boolean;
 }
 export function token(text: string | Uint8Array): string {
   return createHash('sha256').update(text).digest('hex');
@@ -137,6 +157,7 @@ interface Protection {
   batch?: SuggestionBatch;
   publication?: { status: 'staged' } | { status: 'failed'; error: unknown };
   addedRequests?: Set<string>;
+  effects?: Map<string, StructureEffect>;
   unchanged?: Set<string>;
   progress?: { stamp: string; batch: ReviewedBatch; unchanged: string[] };
   revised?: Map<string, Suggestion>;
@@ -168,6 +189,86 @@ export interface ToolWriteReceipt {
   version: string;
 }
 const foldChange = Symbol('fold change');
+
+/** Check the resulting tree, including a later update in the same submitted batch. */
+function checkSplit(
+  original: MindNode,
+  preview: MindNode,
+  operations: Operation[],
+  explicit: boolean,
+) {
+  const parents = new Set(operations.flatMap((op) => (op.type === 'add' ? [op.parentId] : [])));
+  if (explicit && !parents.size)
+    throw new MindError('SUGGESTION', '拆分须同时提交原节正文与新下级。');
+  const normalize = (text: string) => text.replace(/\s+/gu, '');
+  const splitParents = new Set(
+    operations.flatMap((op) =>
+      op.type === 'update' && op.body !== undefined && parents.has(op.id) ? [op.id] : [],
+    ),
+  );
+  if (explicit && parents.size > 1 && !splitParents.size)
+    throw new MindError('SUGGESTION', '拆分须同时提交原节正文与新下级。');
+  for (const id of parents) {
+    const split = explicit && (parents.size === 1 || splitParents.has(id));
+    const source = find(original, id);
+    const next = flatten(preview).find((r) => r.node.id === id)?.node;
+    if (!next) {
+      if (split) throw new MindError('SUGGESTION', '拆分须保留原节。');
+      continue;
+    }
+    const originalChildren = new Set(source.children.map((child) => child.id));
+    const children = next.children
+      .filter((child) => !originalChildren.has(child.id))
+      .flatMap((child) => flatten(child).map(({ node }) => node));
+    const bodies = children.map((child) => normalize(child.body)).filter(Boolean);
+    const body = normalize(source.body);
+    const retained = normalize(next.body);
+    // An unlabelled add that copies the whole parent (also across several children)
+    // is unambiguous. Ordinary additions with independent material remain unchanged.
+    const duplicated =
+      !!body && retained.includes(body) && (bodies.includes(body) || bodies.join('') === body);
+    if (
+      duplicated ||
+      (split &&
+        body &&
+        (!bodies.length ||
+          retained === body ||
+          (retained && bodies.some((b) => b.includes(retained) || retained.includes(b)))))
+    )
+      throw new MindError(
+        'SUGGESTION',
+        '拆分后原节只留标题或一句概括，请将原正文分入新下级，避免重复。',
+      );
+    if (!split || !body) continue;
+    const remaining = new Map<string, number>();
+    for (const { text } of naturalParagraphs(source.body)) {
+      const paragraph = text.trim();
+      remaining.set(paragraph, (remaining.get(paragraph) ?? 0) + 1);
+    }
+    let verbatim = true;
+    for (const child of children) {
+      for (const { text } of naturalParagraphs(child.body)) {
+        const paragraph = text.trim();
+        const left = remaining.get(paragraph);
+        if (left === undefined) verbatim = false;
+        else if (left === 0)
+          throw new MindError('SUGGESTION', '新下级重复收录了同一原段，请核对拆分。');
+        else remaining.set(paragraph, left - 1);
+      }
+    }
+    // Missing passages are unambiguous only when every child passage was copied verbatim.
+    if (verbatim && [...remaining.values()].some((count) => count > 0))
+      throw new MindError('SUGGESTION', '新下级遗漏了原正文段落，请核对拆分。');
+  }
+}
+
+// Keep legacy single-field batches editable on old hosts. Operations requiring the
+// range grant use their own queue, whose receipts also support byte-exact undo.
+function usesRangeQueue(scope: Scope, entries: Suggestion[]) {
+  if (!scope.structureIds || scope.revisions) return false;
+  const oldField = { polish: 'body', expand: 'children', title: 'title', note: 'note' }[scope.mode];
+  return entries.some((entry) => entry.field !== oldField);
+}
 
 export class DocumentStore {
   prepareFoldQuotes?: (key: string, before: string, after: string) => Promise<void>;
@@ -327,7 +428,8 @@ export class DocumentStore {
     const text = await this.disk.read(key);
     if (text === undefined) throw new MindError('NOT_FOUND', '导图文件不存在');
     const document = parseDocument(text);
-    const snapshot = { document, revision: document.revision, token: token(text), text };
+    // JSON.parse preserves -0. The host needs positive zero for this nonnegative counter.
+    const snapshot = { document, revision: Math.abs(document.revision), token: token(text), text };
     this.cache.set(key, { version, snapshot });
     if (this.cache.size > 20) this.cache.delete(this.cache.keys().next().value!);
     return snapshot;
@@ -592,7 +694,12 @@ export class DocumentStore {
               active.batch?.entries ??
               (scope.revisions
                 ? [...(active.revised?.values() ?? [])]
-                : suggestedEntries(scope, snapshot.document.root, preview));
+                : suggestedEntries(
+                    scope,
+                    snapshot.document.root,
+                    preview,
+                    Array.from(active.effects?.values() ?? []),
+                  ));
             await this.publishBatch(active, entries);
           }
         }
@@ -668,6 +775,19 @@ export class DocumentStore {
       this.disk.reviewKey?.(key, sessionId, documentId, kind) ?? key + '.' + documentId + '.' + kind
     );
   }
+  private structureHistory(key: string, sessionId: string, documentId: string) {
+    return new StructureHistory(this.disk, sessionId, (kind) =>
+      this.reviewKey(key, sessionId, documentId, kind),
+    );
+  }
+  async historySnapshot(key: string, sessionId: string, snapshot: Snapshot) {
+    return {
+      ...snapshot,
+      structureRedo: await this.structureHistory(key, sessionId, snapshot.document.id).canRedo(
+        snapshot.token,
+      ),
+    };
+  }
   private async withheld(path: string) {
     try {
       const text = await this.disk.read(path);
@@ -695,7 +815,15 @@ export class DocumentStore {
     await this.disk.write(path, JSON.stringify([...ids]), text, sessionId);
   }
   private async queuePaths(key: string, sessionId: string, snapshot: Snapshot) {
-    const [primary, paragraphs, deferred, paragraphDeferred, journal] = await Promise.all([
+    const [
+      primary,
+      paragraphs,
+      deferred,
+      paragraphDeferred,
+      journal,
+      structure,
+      structureDeferred,
+    ] = await Promise.all([
       this.disk.suggestionKeys?.(key, sessionId, snapshot.document.id) ?? [
         key + '.' + snapshot.document.id + '.suggestions',
       ],
@@ -703,8 +831,18 @@ export class DocumentStore {
       this.reviewKey(key, sessionId, snapshot.document.id, 'deferred'),
       this.reviewKey(key, sessionId, snapshot.document.id, 'paragraph-deferred'),
       this.reviewKey(key, sessionId, snapshot.document.id, 'withheld'),
+      this.reviewKey(key, sessionId, snapshot.document.id, 'structure-suggestions'),
+      this.reviewKey(key, sessionId, snapshot.document.id, 'structure-deferred'),
     ]);
-    return { primary, paragraphs, deferred, paragraphDeferred, journal };
+    return {
+      primary,
+      paragraphs,
+      deferred,
+      paragraphDeferred,
+      journal,
+      structure,
+      structureDeferred,
+    };
   }
   private async readQueue(
     path: string,
@@ -764,13 +902,23 @@ export class DocumentStore {
       this.draftFile(key, sessionId, snapshot),
     ]);
     const read = (path: string) => this.readQueue(path, snapshot, withheld.ids, metadata.editions);
-    const [originals, paragraphs, deferred, paragraphDeferred] = await Promise.all([
-      Promise.all(paths.primary.map(read)),
-      read(paths.paragraphs),
-      read(paths.deferred),
-      read(paths.paragraphDeferred),
-    ]);
-    const files = [...originals, paragraphs, deferred, paragraphDeferred];
+    const [originals, paragraphs, deferred, paragraphDeferred, structure, structureDeferred] =
+      await Promise.all([
+        Promise.all(paths.primary.map(read)),
+        read(paths.paragraphs),
+        read(paths.deferred),
+        read(paths.paragraphDeferred),
+        read(paths.structure),
+        read(paths.structureDeferred),
+      ]);
+    const files = [
+      ...originals,
+      paragraphs,
+      deferred,
+      paragraphDeferred,
+      structure,
+      structureDeferred,
+    ];
     if (snapshot.document.deletedReviewTargets?.length) {
       const missing = new Set(snapshot.document.deletedReviewTargets);
       for (const { node } of flatten(snapshot.document.root)) missing.delete(node.id);
@@ -790,14 +938,16 @@ export class DocumentStore {
       }
     }
     const primary = originals.find((file) => file.text !== undefined) ?? originals[0];
-    const merged = mergeBatches([...originals, paragraphs].map((file) => file.batches));
-    const overflow = mergeBatches([deferred.batches, paragraphDeferred.batches]);
+    const merged = mergeBatches([...originals, paragraphs, structure].map((file) => file.batches));
+    const overflow = mergeBatches([
+      deferred.batches,
+      paragraphDeferred.batches,
+      structureDeferred.batches,
+    ]);
     const damaged = files.find((file) => file.corrupt);
-    const waiting = deferred.batches.length
-      ? deferred.path
-      : paragraphDeferred.batches.length
-        ? paragraphDeferred.path
-        : undefined;
+    const waiting = [deferred, paragraphDeferred, structureDeferred].find(
+      (file) => file.batches.length,
+    )?.path;
     const showDeferred = waiting && !damaged && !merged.batches.length && !merged.conflicts.size;
     const batches = (showDeferred ? overflow : merged).batches;
     const all = mergeBatches(files.map((f) => f.batches));
@@ -818,6 +968,8 @@ export class DocumentStore {
       paragraphs,
       deferred,
       paragraphDeferred,
+      structure,
+      structureDeferred,
       waiting,
       journal: paths.journal,
       journalText: withheld.text,
@@ -864,6 +1016,8 @@ export class DocumentStore {
       const batches = this.reviewed(queues.batches);
       const entry = batches.find((b) => b.id === pin.batchId)?.entries.find((e) => e.id === pin.id);
       if (!entry) throw processedSuggestion();
+      if (entry.field === 'structure' && value !== undefined)
+        throw new MindError('SUGGESTION', '请整组处理结构建议。');
       const file = queues.metadata;
       const prior = file.drafts.find((r) => r.batchId === pin.batchId && r.id === pin.id);
       if (prior?.stamp !== pin.draftStamp) throw changedDraft();
@@ -967,7 +1121,10 @@ export class DocumentStore {
     return {
       side,
       metadata: queues.metadata,
-      deferred: side === queues.deferred || side === queues.paragraphDeferred,
+      deferred:
+        side === queues.deferred ||
+        side === queues.paragraphDeferred ||
+        side === queues.structureDeferred,
     };
   }
   private async publishRevisions(active: Protection, entries: Suggestion[]) {
@@ -1017,7 +1174,7 @@ export class DocumentStore {
         const replacement =
           old.field === 'children' && next.field === 'children'
             ? { ...old, additions: next.additions, version }
-            : old.field !== 'children' && next.field === old.field
+            : old.field !== 'children' && old.field !== 'structure' && next.field === old.field
               ? { ...old, after: next.after, version }
               : undefined;
         if (!replacement) throw updatedSuggestion();
@@ -1063,7 +1220,9 @@ export class DocumentStore {
           queues.metadata,
           scope.sessionId,
           restore,
-          side === queues.deferred || side === queues.paragraphDeferred,
+          side === queues.deferred ||
+            side === queues.paragraphDeferred ||
+            side === queues.structureDeferred,
         );
     }
     active.replaced = undefined;
@@ -1071,14 +1230,38 @@ export class DocumentStore {
   private async stageBatch(active: Protection) {
     const { scope, snapshot, batch } = active;
     const queues = await this.reviewFiles(scope.key, scope.sessionId, snapshot);
-    const overlap = scopeMatches(
-      scope,
-      queues.files.flatMap((f) => f.batches.filter((b) => b.id !== scope.batch)),
-    );
+    const others = queues.files.flatMap((f) => f.batches.filter((b) => b.id !== scope.batch));
+    const overlap = scopeMatches(scope, others);
+    for (const other of others)
+      for (const entry of other.entries) {
+        if (
+          batch!.entries.some(
+            (next) =>
+              structureOverlaps(next, entry) ||
+              (next.id === entry.id &&
+                next.field === entry.field &&
+                (next.field !== 'body' ||
+                  entry.field !== 'body' ||
+                  !next.paragraphs ||
+                  !entry.paragraphs ||
+                  next.paragraphs.some((n) => entry.paragraphs!.includes(n)))),
+          )
+        )
+          overlap.push({ batchId: other.id, entry, exact: false });
+      }
     if (overlap.length) throw overlapError(overlap, snapshot.document.root);
     // Keep the entire batch together, including when a mixed selection overflows.
-    const primary = scope.paragraphs?.length ? queues.paragraphs : queues.primary;
-    const deferred = scope.paragraphs?.length ? queues.paragraphDeferred : queues.deferred;
+    const structural = usesRangeQueue(scope, batch!.entries);
+    const primary = structural
+      ? queues.structure
+      : scope.paragraphs?.length
+        ? queues.paragraphs
+        : queues.primary;
+    const deferred = structural
+      ? queues.structureDeferred
+      : scope.paragraphs?.length
+        ? queues.paragraphDeferred
+        : queues.deferred;
     const append = async (side: SuggestionFile) => {
       if (side.corrupt) throw new MindError('SUGGESTION_CORRUPT', '待审文件损坏，请先处理旧批次');
       const own = side.stored.find((b) => b.id === scope.batch);
@@ -1193,6 +1376,8 @@ export class DocumentStore {
         paths.paragraphs,
         paths.deferred,
         paths.paragraphDeferred,
+        paths.structure,
+        paths.structureDeferred,
         paths.journal,
       ];
       const versions = await Promise.all(keys.map((path) => this.disk.version!(path)));
@@ -1257,6 +1442,7 @@ export class DocumentStore {
     scope: Scope,
     operations: Operation[],
     signal?: AbortSignal,
+    intent?: 'split' | 'merge',
   ) {
     signal?.throwIfAborted();
     if (scope.cancelled || this.scopes.get(sessionId) !== scope)
@@ -1275,7 +1461,8 @@ export class DocumentStore {
     );
     // Enforce selected fields before depth normalization so a mixed invalid
     // batch cannot stage even its otherwise permitted prefix.
-    checkScope(scope, operations);
+    const baseline = (!scope.revisions && this.previews.get(sessionId)) || snapshot.document.root;
+    checkScope(scope, operations, baseline);
     for (const op of operations) {
       if (op.type !== 'update' || op.body === undefined) continue;
       const ordinals = scope.paragraphs?.filter((p) => p.nodeId === op.id).map((p) => p.ordinal);
@@ -1299,22 +1486,35 @@ export class DocumentStore {
           throw new MindError('ONE_LEVEL', '新增结构超出了这条建议原有的深度授权。');
       }
     }
-    const authorized =
-      scope.mode === 'expand' && !scope.revisions
-        ? new ProgressiveGeneration().authorize(
-            sessionId,
-            key,
-            snapshot.document.root,
-            operations,
-            scope,
-          ).operations
-        : operations;
+    let authorized = operations;
+    if (scope.mode === 'expand' && !scope.revisions) {
+      const whole = new Set(scope.structureIds);
+      const legacyAdds = operations.filter((op) => op.type === 'add' && !whole.has(op.parentId));
+      if (legacyAdds.length) {
+        const normalized = new ProgressiveGeneration().authorize(
+          sessionId,
+          key,
+          snapshot.document.root,
+          legacyAdds,
+          scope,
+        ).operations;
+        const replacements = new Map<Operation, Operation>(
+          legacyAdds.map((op, i) => [op, normalized[i]]),
+        );
+        authorized = operations.map((op) => replacements.get(op) ?? op);
+      }
+    }
     // Replaying a partial structural submission must not append the same children twice.
     const request =
-      !scope.revisions && scope.mode === 'expand' ? token(JSON.stringify(authorized)) : undefined;
+      !scope.revisions &&
+      (scope.mode === 'expand' ||
+        (scope.structureIds && authorized.some((op) => op.type !== 'update')))
+        ? token(JSON.stringify(authorized))
+        : undefined;
     if (request && protection.addedRequests?.has(request)) return snapshot;
-    const baseline = (!scope.revisions && this.previews.get(sessionId)) || snapshot.document.root;
     const next = authorized.length ? applyOperations(baseline, authorized, scope) : baseline;
+    if (scope.structureIds && !scope.revisions)
+      checkSplit(baseline, next, authorized, intent === 'split');
     signal?.throwIfAborted();
     if (scope.cancelled) throw new MindError('CANCELLED', '本次选区任务已取消');
     if (scope.revisions) {
@@ -1327,6 +1527,7 @@ export class DocumentStore {
       )) {
         const target = scope.revisions.find((r) => r.id === id)!;
         const { digest: _, ...old } = target.entry;
+        if (old.field === 'structure') throw updatedSuggestion();
         if (old.field === 'children') {
           const entry = structural.find((e) => e.id === id);
           if (
@@ -1342,6 +1543,9 @@ export class DocumentStore {
         }
       }
     }
+    if (scope.structureIds && !scope.revisions)
+      for (const effect of structureEffects(authorized, intent))
+        (protection.effects ??= new Map()).set(JSON.stringify([effect.kind, effect.id]), effect);
     this.previews.set(sessionId, next);
     if (request) (protection.addedRequests ??= new Set()).add(request);
     return snapshot;
@@ -1355,13 +1559,16 @@ export class DocumentStore {
       scope,
       signal,
       unchangedIds = [],
-    }: { scope: Scope; signal: AbortSignal; unchangedIds?: string[] },
+      intent,
+    }: { scope: Scope; signal: AbortSignal; unchangedIds?: string[]; intent?: 'split' | 'merge' },
   ) {
     return this.serial(key, async () => {
-      if (unchangedIds.some((id) => !scope.ids.includes(id)))
+      if (unchangedIds.some((id) => !scope.ids.includes(id) && !scope.structureIds?.includes(id)))
         throw new MindError('SCOPE_VIOLATION', '无需修改的条目越出本轮范围。');
       if (!operations.length && !unchangedIds.length)
         throw new MindError('SELECTION', '请提交修改或已核对的条目。');
+      if (intent && (!scope.structureIds || scope.revisions))
+        throw new MindError('SCOPE_VIOLATION', '请重新引用需要改结构的节点。');
       const snapshot = await this.changePreview(
         key,
         expected,
@@ -1369,18 +1576,27 @@ export class DocumentStore {
         scope,
         operations,
         signal,
+        intent,
       );
       if (signal.aborted) this.cancelScope(sessionId);
       signal.throwIfAborted();
-      const entries = scope.revisions
-        ? [...(this.protections.get(sessionId)!.revised?.values() ?? [])]
-        : suggestedEntries(scope, snapshot.document.root, this.previews.get(sessionId)!);
-      const suggested = new Set(entries.map((entry) => entry.id));
       const active = this.protections.get(sessionId)!;
+      const entries = scope.revisions
+        ? [...(active.revised?.values() ?? [])]
+        : suggestedEntries(
+            scope,
+            snapshot.document.root,
+            this.previews.get(sessionId)!,
+            Array.from(active.effects?.values() ?? []),
+          );
+      const suggested = new Set(entries.map((entry) => entry.id));
       const unchanged = (active.unchanged ??= new Set());
       for (const id of unchangedIds) unchanged.add(id);
       for (const id of suggested) unchanged.delete(id);
-      const missing = scope.ids.filter((id) => !suggested.has(id) && !unchanged.has(id));
+      const structural = usesRangeQueue(scope, entries);
+      const missing = structural
+        ? []
+        : scope.ids.filter((id) => !suggested.has(id) && !unchanged.has(id));
       if (!missing.length) {
         const cancel = () => {
           if (active.publication?.status !== 'staged') this.cancelScope(sessionId);
@@ -1436,6 +1652,8 @@ export class DocumentStore {
       sessionId,
       actor,
       (d) => {
+        if (d.originalNumbering && operations.some((op) => op.type === 'confirm-reference'))
+          throw new MindError('PROFILE', '原稿中的条款引用请对照原文手工核对。');
         const folding = actor === 'human' && operations.every(foldUpdate);
         const changed = this.recordChange(
           d,
@@ -1654,7 +1872,95 @@ export class DocumentStore {
     d.root = next;
     return true;
   }
-  async undo(key: string, expected: Version, sessionId: string, redo = false, aiOnly = false) {
+  async undo(
+    key: string,
+    expected: Version,
+    sessionId: string,
+    redo = false,
+    aiOnly = false,
+    reopenStructure = false,
+  ) {
+    const restored = await this.serial(key, async () => {
+      this.assertWrite(key, sessionId, 'human');
+      const source = await this.read(key);
+      this.checkVersion(source, expected);
+      const { document } = source;
+      if (!redo && !document.history[document.cursor - 1]?.id.startsWith('structure:')) return;
+      const history = this.structureHistory(key, sessionId, document.id);
+      const commit = await this.prepare(key, source.text, sessionId);
+      const image = await history.restore(source.text, redo, reopenStructure);
+      if (!image) return;
+      const { text, reviews } = image;
+      const target = parseDocument(text);
+      if (target.id !== document.id)
+        throw new MindError('HISTORY_CONFLICT', '结构采用的原件不属于该文稿。');
+      const queues = await this.reviewFiles(key, sessionId, source);
+      if (queues.damaged) throw new MindError('SUGGESTION', queues.queueNotice ?? '待审文件损坏');
+      if (reviews) {
+        const saved = [...reviews.primary, ...reviews.deferred];
+        if (pendingBatches(saved, document.lastAdoption, document.additionalAdoptions).length)
+          throw new MindError('HISTORY_CONFLICT', '保存的待审组与本次采用记录不符。');
+        const batches = new Set(saved.map((b) => b.id));
+        const copies = queues.files.map((file) => file.stored.filter((b) => batches.has(b.id)));
+        if (mergeBatches([...copies, saved]).conflicts.size)
+          throw new MindError('CONFLICT', '待审组的另一份记录已改变，请核对后再撤销。');
+      }
+      const live = new Set(flatten(target.root).map(({ node }) => node.id));
+      const removed = new Set(
+        flatten(document.root)
+          .map(({ node }) => node.id)
+          .filter((id) => !live.has(id)),
+      );
+      // A reopened group is satisfied by its own redo. Other waiting groups still protect their nodes.
+      const remaining = redo
+        ? pendingBatches(queues.allBatches, target.lastAdoption, target.additionalAdoptions)
+        : queues.allBatches;
+      const pending = remaining.some((batch) =>
+        batch.entries.some(
+          (entry) =>
+            removed.has(entry.id) ||
+            (entry.field === 'structure' && entry.patch.changes.some((c) => removed.has(c.id))),
+        ),
+      );
+      if (pending)
+        throw new MindError('CONFLICT', '撤销或重做会移除新的待审稿所在节点，请先处理这些建议。');
+      // Compact the departing manuscript's receipts on redo as well: a second
+      // redo replaces its predecessor's lastAdoption and would expose it again.
+      for (const file of queues.files) {
+        // Undo from the review summary exposes the same stored, host-validated receipt again.
+        // Global history retains its original behaviour, including on archived clients.
+        const reopen =
+          !redo &&
+          reopenStructure &&
+          (file === queues.structure || file === queues.structureDeferred);
+        let left = file.stored;
+        if (reopen) {
+          // Later adoptions and chapter-bulk compaction may have retired these
+          // entries. The current manuscript's receipts mask them until commit,
+          // so a failed write can be retried without publishing half a group.
+          const saved = file === queues.structure ? reviews?.primary : reviews?.deferred;
+          if (saved?.length) {
+            const restored = mergeBatches([file.stored, saved]);
+            left = restored.batches;
+          }
+        } else
+          left = pendingBatches(file.stored, document.lastAdoption, document.additionalAdoptions);
+        if (left !== file.stored) file.text = await this.saveSuggestions(file, left, sessionId);
+      }
+      const latest = await Promise.all(
+        queues.files.map(async (file) => (await this.disk.read(file.path)) === file.text),
+      );
+      if (latest.includes(false)) throw new MindError('CONFLICT', '待审队列已经改变，请重新核对。');
+      await commit(text);
+      this.cache.delete(key);
+      return this.historySnapshot(key, sessionId, {
+        document: target,
+        revision: target.revision,
+        token: token(text),
+        text,
+      });
+    });
+    if (restored) return { ...restored, redoneDeletion: undefined };
     let redoneDeletion: Pick<DeletionReceipt, 'nodeCount' | 'pendingCount'> | undefined;
     const snapshot = await this.transaction(
       key,
@@ -1665,6 +1971,14 @@ export class DocumentStore {
         const h = d.history[redo ? d.cursor : d.cursor - 1];
         if (!h || (aiOnly && h.label !== 'AI'))
           throw new MindError('HISTORY', '没有可撤销的对应修改');
+        if (isRenumberStep(h) && d.originalNumbering) {
+          if (!d.originalRenumberWarning)
+            throw new MindError('HISTORY_CONFLICT', '缺少原稿编号记录，无法恢复编号。');
+          if (redo) delete d.originalNumbering.irregular;
+          else d.originalNumbering.irregular = d.originalRenumberWarning;
+          d.cursor += redo ? 1 : -1;
+          return;
+        }
         let review;
         if (redo && h.id.startsWith('delete:') && h.patch) {
           const removed = new Set(
@@ -1844,16 +2158,40 @@ export class DocumentStore {
       return snapshot;
     };
     if (!adopt) return dismiss();
+    const entries = [...groups.values()].flat();
+    const structured = entries.filter((entry) => entry.field === 'structure');
+    if (structured.length && edit !== undefined)
+      throw new MindError('SUGGESTION', '请整组采用或放弃结构建议。');
     const operations = adoptionOperations(
       snapshot.document.root,
-      [...groups.values()].flat(),
+      entries.filter((e) => e.field !== 'structure'),
       edit,
     );
     let next = snapshot.document.root;
     for (let start = 0; start < operations.length; start += 1000)
       next = applyOperations(next, operations.slice(start, start + 1000));
+    for (const entry of structured) {
+      try {
+        next = applyStructure(next, entry);
+      } catch {
+        throw new MindError('CONFLICT', '生成建议后，相关节点已经改变。请重新核对整组结构。');
+      }
+    }
     const d = this.editableDocument(snapshot.text);
-    if (!this.recordChange(d, next, crypto.randomUUID(), 'AI')) return dismiss();
+    const exactUndo = sources.some(
+      (file) => file === queues.structure || file === queues.structureDeferred,
+    );
+    const pendingOutsideDecision = queues.allBatches.some((batch) =>
+      batch.entries.some(
+        (other) =>
+          !keys.has(reviewKey(batch.id, other.id)) &&
+          structured.some((entry) => structureOverlaps(entry, other)),
+      ),
+    );
+    if (pendingOutsideDecision)
+      throw new MindError('CONFLICT', '结构组涉及其他待审稿，请先核对重叠建议。');
+    const groupId = (exactUndo ? 'structure:' : '') + crypto.randomUUID();
+    if (!this.recordChange(d, next, groupId, 'AI')) return dismiss();
     const commit = await this.prepare(key, snapshot.text, sessionId);
     await this.protectOriginals(key, sessionId, snapshot.text, d, sources);
     for (const file of queues.files) {
@@ -1872,7 +2210,23 @@ export class DocumentStore {
     const saved = await this.save(
       key,
       sessionId,
-      commit,
+      exactUndo
+        ? async (text, check, abort) => {
+            const included = (file: SuggestionFile) =>
+              file.batches.flatMap((batch) => {
+                const entries = batch.entries.filter((entry) =>
+                  keys.has(reviewKey(batch.id, entry.id)),
+                );
+                return entries.length ? [{ ...batch, entries }] : [];
+              });
+            await this.structureHistory(key, sessionId, d.id).record(snapshot.text, text, {
+              primary: included(queues.structure),
+              deferred: included(queues.structureDeferred),
+            });
+            await verifyDecision();
+            await commit(text, check, abort);
+          }
+        : commit,
       d,
       () => signal?.throwIfAborted(),
       signal,
@@ -1904,9 +2258,61 @@ export class DocumentStore {
     numberingScheme: Numbering,
   ) {
     return this.transaction(key, expected, sessionId, 'human', (d) => {
+      if (d.originalNumbering)
+        throw new MindError('PROFILE', '请先确认转为智能整理，再切换文种或编号。');
       if (d.documentType === documentType && d.numberingScheme === numberingScheme) return false;
       d.documentType = documentType;
       d.numberingScheme = numberingScheme;
+    });
+  }
+  async renumberOriginal(key: string, expected: Version, sessionId: string) {
+    return this.transaction(key, expected, sessionId, 'human', (d) => {
+      if (!d.originalNumbering?.irregular) return false;
+      d.originalRenumberWarning = d.originalNumbering.irregular;
+      d.history.splice(d.cursor, Infinity, {
+        id: renumberStepId,
+        label: '按原写法重排 / Renumber',
+        time: new Date().toISOString(),
+        patch: { rootId: d.root.id, changes: [] },
+      });
+      d.cursor++;
+      delete d.originalNumbering.irregular;
+    });
+  }
+  async convertOriginal(key: string, expected: Version, sessionId: string) {
+    return this.transaction(key, expected, sessionId, 'human', async (d, source) => {
+      if (!d.originalNumbering) return false;
+      if (this.disk.backups) {
+        const fileKey = await this.disk.backups.fileKey(key, sessionId, d.id);
+        await this.copy(fileKey, source.text, sessionId);
+      }
+      // Detect against the current document, including edits made since import.
+      // Preserve the original token index so existing undo entries and queued
+      // title edits still refer to the same underlying strings.
+      const headings = numberedTitles(d.root, profileFor(d));
+      const evidence: ImportParagraphEvidence[] = [...headings.values()].map((h, i) => ({
+        paragraph: i + 1,
+        text: h.heading,
+        nodeId: h.id,
+        kind: 'heading',
+        evidence: h.depth ? 'explicit-heading' : 'document-title',
+        numbering: h.prefix ? readMarker(h.prefix) : undefined,
+      }));
+      const analysis = analyzeImportNumbering(
+        d.root,
+        evidence,
+        d.importNumbering?.prefixes ?? {},
+        d.root.title,
+        d.sourceFile?.path.split(/[\\/]/u).at(-1) ?? '',
+      );
+      d.documentType = analysis.detection.documentType;
+      d.numberingScheme = analysis.detection.numberingScheme;
+      d.importNumbering = analysis.importNumbering;
+      // Conversion retires numbering-only steps. Ordinary edits remain undoable.
+      d.cursor -= d.history.slice(0, d.cursor).filter(isRenumberStep).length;
+      d.history = d.history.filter((h) => !isRenumberStep(h));
+      delete d.originalRenumberWarning;
+      delete d.originalNumbering;
     });
   }
   async setExpansion(
@@ -1980,6 +2386,8 @@ export class DocumentStore {
         (!!d.lastAdoption && last?.label === 'AI'),
     );
     d.cursor = Math.max(0, d.cursor - removed);
+    if (d.originalRenumberWarning && !d.history.some(isRenumberStep))
+      delete d.originalRenumberWarning;
     if (removed) d.historyLimited = true;
     if (d.deletedReviewTargets?.length) {
       // A restored target needs its marker only while a previous reader could redo that deletion.

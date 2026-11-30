@@ -1,6 +1,9 @@
+import { OriginalNumberingNotice } from './components/DocumentProfile.tsx';
+import { ImportFilePicker } from './components/ImportManuscript.tsx';
+import { isProjectedTarget } from './structure-projection.ts';
 import { breakpoints } from '../style-tokens.ts';
 import { Icon } from './components/Icon.tsx';
-import React, { useEffect, useId, useMemo, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useMemo, useState } from 'react';
 import { useBlockQuotes } from './hooks/useBlockQuotes.ts';
 import { composing } from './keyboard.ts';
 import { itemKey } from './selection.ts';
@@ -32,6 +35,23 @@ import { WritingDock } from './components/WritingDock.tsx';
 export function Editor(props: EditorProps) {
   const c = useEditor(props);
   const cover = useChatCover(c);
+  const { writingBridge, sessionId } = props;
+  const { tab } = c.tabInfo;
+  const path = c.snapshot?.path;
+  useLayoutEffect(() => {
+    if (!writingBridge || !tab.visible) return;
+    return writingBridge.mountVisible(sessionId, {
+      id: tab.id,
+      path,
+      showFiles() {
+        // The file picker owns draft flushing, locked-state checks and keyboard focus.
+        c.editorElement.current
+          ?.querySelector<HTMLButtonElement>('.mw-file-trigger[aria-expanded="false"]')
+          ?.click();
+      },
+    });
+  }, [writingBridge, sessionId, tab.id, tab.visible, path, c.editorElement]);
+
   useEffect(() => {
     const app = c.editorElement.current;
     if (cover === 'dom' && app && app.ownerDocument?.fullscreenElement === app)
@@ -124,13 +144,17 @@ export function Editor(props: EditorProps) {
   }, [sameParagraph]);
   const hasWorkspace = !!(
     c.snapshot &&
-    (c.navigation.hasContent || (c.view === 'preview' && c.aiReviewCount > 0))
+    (c.navigation.hasContent ||
+      c.creatingParentId ||
+      c.structurePreview ||
+      (c.view === 'preview' && c.aiReviewCount > 0))
   );
   return (
     <section
       ref={c.editorElement}
       className="mw-app mw-compact"
       data-mw-style={c.uiStyle}
+      data-mw-view={hasWorkspace ? c.view : c.snapshot ? 'empty' : undefined}
       lang={c.language}
       style={{ '--mw-editor-height': c.navigation.editorHeight + 'px' } as React.CSSProperties}
       data-wide={c.navigation.editorWidth >= breakpoints.wide}
@@ -139,11 +163,24 @@ export function Editor(props: EditorProps) {
       tabIndex={0}
       onPointerDownCapture={(e) => {
         c.rememberPointer(e);
-        if (e.button === 2 && target(e) && !(e.target as HTMLElement).closest('[data-review-key]'))
+        if (
+          e.button === 2 &&
+          target(e) &&
+          !isProjectedTarget(e.target as Element, c.structurePreview)
+        )
           e.preventDefault();
       }}
+      onClickCapture={(e) => {
+        // A mouse decision can replace the button with the next proposal's identical action.
+        // Leave keyboard activation and its normal focus order under the author's control.
+        if (e.detail > 0 && (e.target as Element).closest('button[data-return-to-surface]')) {
+          c.editorElement.current?.querySelector<HTMLElement>('.mw-workspace')?.focus({
+            preventScroll: true,
+          });
+        }
+      }}
       onContextMenu={(e) => {
-        if ((e.target as HTMLElement).closest('[data-review-key]')) {
+        if (isProjectedTarget(e.target as Element, c.structurePreview)) {
           // Keep the native selection/copy menu. A projected fragment grants no manuscript access.
           setMenu(undefined);
           return;
@@ -156,9 +193,27 @@ export function Editor(props: EditorProps) {
       }}
       onKeyDownCapture={(e) => {
         if (composing(e.nativeEvent)) return;
+        const focus = e.target as HTMLElement;
+        // Undo from a visible adoption receipt restores the reviewed group with its draft.
+        if (
+          ((!!c.reviewSummary?.structure && !c.aiReviewCount) ||
+            (c.feedback?.type === 'review' &&
+              c.snapshot?.undoAdoptionId?.startsWith('structure:'))) &&
+          c.canUndoReview &&
+          (e.ctrlKey || e.metaKey) &&
+          !e.shiftKey &&
+          !e.altKey &&
+          e.key.toLowerCase() === 'z' &&
+          !focus.closest('input,textarea,select,[contenteditable=true]')
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          void c.perform(c.undoReview);
+          return;
+        }
         const el = target(e);
         if (!el?.dataset.nodeId) return;
-        if (el.dataset.reviewKey !== undefined) {
+        if (el.dataset.reviewKey !== undefined || isProjectedTarget(focus, c.structurePreview)) {
           if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') {
             e.preventDefault();
             e.stopPropagation();
@@ -193,6 +248,7 @@ export function Editor(props: EditorProps) {
         addReview={quotes.addReview}
       >
         <CompactToolbar editor={c} onFocusDock={focusDock} />
+        <OriginalNumberingNotice editor={c} />
         {menu &&
           sameParagraph &&
           c.snapshot?.path === menu.path &&
@@ -221,17 +277,7 @@ export function Editor(props: EditorProps) {
             <button onClick={c.discardDraft}>{c.t('discardDraft')}</button>
           </div>
         )}
-        <input
-          type="file"
-          ref={c.inputFile}
-          accept=".md,.docx"
-          hidden
-          onChange={(e) => {
-            const file = e.target.files?.[0];
-            if (file) void c.perform(() => c.importFile(file));
-            e.currentTarget.value = '';
-          }}
-        />
+        <ImportFilePicker editor={c} />
         {c.creating && (
           <form
             className="mw-drawer mw-create"
@@ -289,7 +335,7 @@ export function Editor(props: EditorProps) {
         )}
         {(c.snapshot || c.loaded) &&
           !c.creating &&
-          !c.navigation.hasContent &&
+          !hasWorkspace &&
           !(c.view === 'preview' && c.aiReviewCount) && (
             <div className="mw-empty">
               <span className="mw-empty-icon">
@@ -347,8 +393,8 @@ export function Editor(props: EditorProps) {
             <Diagnostics key={c.snapshot.path} editor={c} />
             <NavigationBar editor={c} />
             <PasteFeedback editor={c} />
-            {hasWorkspace && (
-              <main className="mw-workspace">
+            {hasWorkspace && c.navigation.viewportReady && (
+              <main className="mw-workspace" data-mw-view={c.view} tabIndex={-1}>
                 {c.view === 'map' && <MindMapView editor={c} openMenu={show} />}
                 {c.view === 'outline' && <OutlineView editor={c} />}
                 {c.view === 'preview' && (

@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { maxWritingInstruction } from '../../model.ts';
+import { creatingChildren, structureSummary } from '../structure-copy.ts';
 import { AiReview } from './AiReview.tsx';
 import { GenerationProgress } from './GenerationProgress.tsx';
 import { ActionButton, type WithEditor } from './toolbar.tsx';
@@ -45,7 +46,39 @@ export function WritingDock({
   const visible = c.tabInfo.tab.visible !== false;
   const reviewing = !!c.review.current && c.drawer === 'ai-review';
   const row = useWritingPresets(c, host, quotes, covered, reason);
-  const active = !covered && visible && !reviewing && (selected || !!row.feedback);
+  const receipt =
+    !c.locked && !c.aiReviewCount && c.snapshot?.token === c.reviewSummary?.token
+      ? c.reviewSummary?.structure
+      : undefined;
+  const receiptLabels = receipt
+    ? structureSummary(receipt.counts, c.language).map((item) => item.text)
+    : [];
+  if (
+    receipt &&
+    c.reviewSummary &&
+    (c.reviewSummary.adopted + c.reviewSummary.discarded > 1 || !receiptLabels.length)
+  ) {
+    receiptLabels.push(
+      c
+        .t('summaryCounts')
+        .replace('{a}', String(c.reviewSummary.adopted))
+        .replace('{d}', String(c.reviewSummary.discarded)),
+    );
+  }
+  const selectedItem = c.orderedItems.length === 1 && c.orderedItems[0];
+  // Choosing a newly split branch issues a fresh selection. Existing signed
+  // quotes, archived references, and paragraph grants retain their membership.
+  const splitParent =
+    selectedItem &&
+    selectedItem.scopeKind === 'node' &&
+    !selectedItem.readOnly &&
+    !selectedItem.reviewBatch &&
+    !selectedItem.renewal &&
+    (!selectedItem.field || selectedItem.field === 'body') &&
+    receipt?.splitParentIds.includes(selectedItem.nodeId)
+      ? selectedItem.nodeId
+      : undefined;
+  const active = !covered && visible && !reviewing && selected;
   const bridge = host.writingBridge;
   const mounted = useSyncExternalStore(
     bridge?.subscribe ?? noSubscription,
@@ -53,12 +86,12 @@ export function WritingDock({
     () => false,
   );
   useLayoutEffect(
-    () => (active && bridge ? bridge.publish(host.sessionId, row) : undefined),
-    [active, bridge, host.sessionId, row],
+    () => (active && bridge ? bridge.publish(host.sessionId, row, c.tabInfo.tab.id) : undefined),
+    [active, bridge, host.sessionId, row, c.tabInfo.tab.id],
   );
   useEffect(() => {
     setFocused(false);
-  }, [c.targets.key, c.snapshot?.token, covered]);
+  }, [c.targets.key, c.snapshot?.token, covered, c.locked]);
   useLayoutEffect(() => {
     if (focused) input.current?.focus({ preventScroll: true });
   }, [focused]);
@@ -66,7 +99,15 @@ export function WritingDock({
     if (!covered || reason || !text.trim()) return;
     void c.perform(() => c.ai('polish'));
   }
-  const phase = c.locked ? 'generating' : reviewing ? 'review' : selected ? 'selected' : 'idle';
+  const phase = c.locked
+    ? 'generating'
+    : reviewing
+      ? 'review'
+      : receipt
+        ? 'summary'
+        : selected
+          ? 'selected'
+          : 'idle';
   const ready = new Set(c.progress?.batch.entries.map((e) => e.id));
   const unchanged = new Set(c.progress?.unchanged);
   function stageChip(id: string) {
@@ -126,6 +167,7 @@ export function WritingDock({
       data-view={c.view}
       data-phase={phase}
       data-locked={c.locked || undefined}
+      data-creating={!!c.creatingParentId || undefined}
       data-expanded={(covered && focused) || undefined}
       onKeyDown={(e) => {
         if (
@@ -142,7 +184,7 @@ export function WritingDock({
         }
       }}
     >
-      <React.Fragment key={phase}>
+      <>
         {c.locked ? (
           <>
             <div className="mw-progress-track" aria-hidden="true">
@@ -151,8 +193,11 @@ export function WritingDock({
             <div className="mw-flow-head mw-progress-head">
               <strong className="mw-active-targets" role="status">
                 <span className="mw-spinner" aria-hidden="true" />
-                {c.t(c.activeMode === 'polish' ? 'progressWriting' : 'progressGeneric')}
-                {c.progress &&
+                {c.creatingParentId
+                  ? creatingChildren(c.language)
+                  : c.t(c.activeMode === 'polish' ? 'progressWriting' : 'progressGeneric')}
+                {!c.creatingParentId &&
+                  c.progress &&
                   ' · ' +
                     c
                       .t('progressCount')
@@ -176,6 +221,37 @@ export function WritingDock({
           </>
         ) : reviewing ? (
           <AiReview editor={c} />
+        ) : receipt ? (
+          <div className="mw-flow-head mw-structure-receipt">
+            <strong role="status">
+              <Icon name="check" /> {c.language.startsWith('zh') ? '已采用' : 'Adopted'} ·{' '}
+              {receiptLabels.join(' · ')}
+            </strong>
+            <button
+              type="button"
+              data-return-to-surface
+              disabled={c.busy || !c.canUndoReview}
+              onClick={() => void c.perform(c.undoReview)}
+            >
+              {c.t('undoReview')}
+            </button>
+            {splitParent && (
+              <button
+                type="button"
+                data-return-to-surface
+                onClick={() => c.chooseItems([c.pickScope(splitParent)])}
+              >
+                {c.language.startsWith('zh') ? '选中拆分后的分支' : 'Select split branch'}
+              </button>
+            )}
+            <button
+              type="button"
+              data-return-to-surface
+              onClick={() => c.setReviewSummary(undefined)}
+            >
+              {c.t('doneReview')}
+            </button>
+          </div>
         ) : (
           <>
             <div className="mw-flow-head">
@@ -291,7 +367,7 @@ export function WritingDock({
             )}
           </>
         )}
-      </React.Fragment>
+      </>
     </section>
   );
 }

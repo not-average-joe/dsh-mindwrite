@@ -334,6 +334,13 @@ export function useSelectionQuotes(
     }
     const editor = live.current;
     const selected = () => editor.navigation.currentSelection.current.items;
+    // Editing or moving a section can overtake its debounced automatic quote.
+    // A signature for that earlier selection must never enter the new revision.
+    const automatic = !command && !selected().some((item) => item.renewal);
+    const version =
+      automatic && selected().length
+        ? (selected().at(-1)?.version ?? editor.snapshot?.token)
+        : undefined;
     const prepared = new Map<string, ResolvedQuote>();
     if (command?.card) prepared.set(itemKey(command.card), command.card);
     const originals = new Map(
@@ -356,7 +363,7 @@ export function useSelectionQuotes(
       };
       pending.current = job;
       setSyncing(true);
-      const valid = () => pending.current === job && editor.currentDocument();
+      const valid = () => pending.current === job && editor.currentDocument(version);
       async function run() {
         let completed = false;
         job.deferred = false;
@@ -442,7 +449,11 @@ export function useSelectionQuotes(
               (i) => !kept.has(itemKey(i)) && !prepared.has(itemKey(i)),
             );
             for (const missing of missingItems) {
-              if (!valid()) return;
+              if (
+                !valid() ||
+                (automatic && missing.version && !editor.currentDocument(missing.version))
+              )
+                return;
               if (inputActive()) {
                 job.deferred = true;
                 return;
@@ -544,7 +555,7 @@ export function useSelectionQuotes(
         } catch (error) {
           if (valid()) c.setError(error instanceof Error ? error.message : c.t('retryHint'));
         } finally {
-          if (valid() && !job.deferred) {
+          if (pending.current === job && !job.deferred) {
             pending.current = undefined;
             setSyncing(false);
             resolve(completed);

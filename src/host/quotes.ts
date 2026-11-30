@@ -83,6 +83,7 @@ const binding = z.object({
   revision: z.number().int(),
   mode: z.enum(['polish', 'reference']),
   frozen: frozenSchema.optional(),
+  rangeWrite: z.literal(true).optional(),
   paragraph: z.number().int().positive().optional(),
   original: z.string().optional(),
   scheme: quoteScheme.optional(),
@@ -340,6 +341,7 @@ export function registerQuotes(
             paragraph,
           );
       const mode = readOnly ? 'reference' : 'polish';
+      const rangeWrite = !!frozen && !readOnly && paragraph === undefined;
       const make = (code: string) =>
         frozen
           ? makeScopeQuote(s.document.root, item, code, scheme, profile, model)
@@ -373,6 +375,7 @@ export function registerQuotes(
             matchesVersion(row, s, base) &&
             row.nodeId === nodeId &&
             row.mode === mode &&
+            !!row.rangeWrite === rangeWrite &&
             row.paragraph === paragraph &&
             (!frozen || row.token === s.token) &&
             row.frozen?.scopeKind === frozen?.scopeKind &&
@@ -418,6 +421,7 @@ export function registerQuotes(
           token: s.token,
           ...(base !== s.token && { foldBase: base }),
           mode,
+          ...(rangeWrite && { rangeWrite: true as const }),
           paragraph,
           ...(pins.length && { pins }),
           original,
@@ -884,6 +888,7 @@ export function registerQuotes(
     const model = scopeModel(s.document.root);
     const entryMode = (r: Binding): Scope['mode'] => {
       const field = r.review?.entry.field ?? 'body';
+      if (field === 'structure') throw new MindError('SUGGESTION', '请整组采用或放弃结构建议。');
       return field === 'children' ? 'expand' : field === 'body' ? 'polish' : field;
     };
     const mode = panelMode ?? entryMode(first);
@@ -913,6 +918,14 @@ export function registerQuotes(
       panelMode ? all.map((c) => forPanelAction(c, mode)) : all,
       mode,
     );
+    // Old signed cards retain the field and depth shown to the author.
+    const structureIds = [
+      ...new Set(
+        grants.flatMap((grant, i) =>
+          rows[i].rangeWrite && !rows[i].review ? grant.members.map((m) => m.nodeId) : [],
+        ),
+      ),
+    ];
     // A body suggestion on a covered child does not pin a title action on its parent.
     const pins = rows.filter((row) => entryMode(row) === mode).flatMap((row) => row.pins ?? []);
     if (
@@ -928,6 +941,7 @@ export function registerQuotes(
       throw updatedSuggestion();
     return {
       ids: permission.ids,
+      ...(structureIds.length && { structureIds }),
       mode,
       pins,
       explicitReview: rows.every((r) => !!r.review),
@@ -1102,7 +1116,7 @@ export function registerQuotes(
     request: Version & {
       documentId: string;
       cards: string[];
-      mode: Scope['mode'];
+      mode?: Scope['mode'];
       instruction: string;
       expansion?: Expansion;
     },
@@ -1155,6 +1169,8 @@ export function registerQuotes(
     resolve,
     reference,
     isReadOnly,
+    isReferenceQuestion: async (session: Agent['session']) =>
+      (await queue).stateOf(session).reading,
     ready: Promise.all([queue, runtime]).then(() => {}),
   };
 }

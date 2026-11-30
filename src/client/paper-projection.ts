@@ -12,11 +12,20 @@ import { numberedTitles } from '../numbering.ts';
 import { paragraphSelection, replaceParagraphs } from '../paragraphs.ts';
 import { reviewDiff, type DiffSpan, type ResearchText } from '../review-diff.ts';
 import type { ReviewPlace } from './review-selection.ts';
+import type { StructureMark } from './structure-projection.ts';
 
 export type PaperMode = 'markup' | 'effect';
 export type PaperSpan = TextSpan & { change?: 'added' | 'removed'; critical?: boolean };
 export type PreviewParagraph = Omit<DocumentParagraph, 'spans'> & {
   paragraph: number;
+  creating?: boolean;
+  structure?: {
+    kind: StructureMark['kind'];
+    badge?: string;
+    previous?: string;
+    first?: boolean;
+    last?: boolean;
+  };
   spans: PaperSpan[];
   review?: ReviewPlace;
   owner?: string;
@@ -168,8 +177,9 @@ export function projectPaper(
   const beforeRoot = beforeNodes.get(root.id) ?? root;
   const numbers = numberedTitles(afterRoot, profile);
   const oldNumbers = beforeRoot === afterRoot ? numbers : numberedTitles(beforeRoot, profile);
-  const refs = referencesByNode(afterRoot);
-  const oldRefs = beforeRoot === afterRoot ? refs : referencesByNode(beforeRoot);
+  const refs = referencesByNode(afterRoot, !!profile.originalNumbering);
+  const oldRefs =
+    beforeRoot === afterRoot ? refs : referencesByNode(beforeRoot, !!profile.originalNumbering);
   const paragraphs: PreviewParagraph[] = [];
   const jobs: MarkupJob[] = [];
   const seen = new Set<string>();

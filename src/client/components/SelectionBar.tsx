@@ -85,6 +85,7 @@ export function ScopeDetails({ editor: c }: WithEditor) {
         <Icon name="up" />
       </summary>
       <div className="mw-scope-detail-list">
+        <small>{c.t('scopeAccess')}</small>
         {c.orderedItems
           .toSorted((a, b) => Number(!!a.readOnly) - Number(!!b.readOnly))
           .map((item) => {
@@ -164,6 +165,7 @@ export function SelectionBar({
       {count > 0 && (
         <button
           className="mw-flow-clear"
+          data-return-to-surface
           onClick={c.clearSelection}
           aria-label={c.t('clearTreeSelection')}
           title={c.t('clearTreeSelection')}

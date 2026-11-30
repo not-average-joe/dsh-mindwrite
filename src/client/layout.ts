@@ -226,34 +226,69 @@ export function exitPort(parent: LayoutNode, arrangement: Arrangement) {
   return { x: parent.x + inset, y: parent.y + parent.h };
 }
 
+function stemLength(gap: number) {
+  return Math.sign(gap) * Math.min(map.edge.stem, (Math.abs(gap) * 3) / 4);
+}
+
 function connection(parent: LayoutNode, row: LayoutNode, arrangement: Arrangement) {
   const { x, y } = exitPort(parent, arrangement);
   const cy = row.y + row.h / 2;
-  if (arrangement === 'directory') {
-    const r = Math.min(map.edge.radius, cy - y, row.x - x);
-    return `M${x},${y} V${cy - r} Q${x},${cy} ${x + r},${cy} H${row.x}`;
+  const down = arrangement === 'down' && parent.depth === 0;
+  if (arrangement !== 'right' && !down) {
+    // Stacked descendants already have a clear vertical gutter beside every sibling.
+    const dx = row.x - x,
+      dy = cy - y;
+    const r = Math.min(map.edge.radius, Math.abs(dx), Math.abs(dy));
+    const path = `M${x},${y} V${cy - Math.sign(dy) * r} Q${x},${cy} ${x + Math.sign(dx) * r},${cy} H${row.x}`;
+    return { path, dropLead: dx };
   }
-  if (arrangement === 'down') {
-    if (row.depth === 1) {
-      const endX = row.x + row.w / 2;
-      const mid = y + (row.y - y) * map.edge.tension;
-      return `M${x},${y} C${x},${mid} ${endX},${mid} ${endX},${row.y}`;
-    }
-    // Stay in the parent's gutter until the target row, including on deep, uneven branches.
-    const endX = row.x;
-    const bend = Math.min(map.down.bend, endX - x, cy - y);
-    return `M${x},${y} V${cy - bend} C${x},${cy} ${endX - bend},${cy} ${endX},${cy}`;
-  }
-  if (Math.abs(y - cy) <= map.card.border / 2) return `M${x},${y} H${row.x}`;
-  const mid = x + (row.x - x) * map.edge.tension;
-  return `M${x},${y} C${mid},${y} ${mid},${cy} ${row.x},${cy}`;
+  // A downward fan is the same route rotated 90 degrees: one horizontal spine
+  // across the chapter columns. Work in the outgoing and cross axes in both cases.
+  const out = down ? y : x,
+    end = down ? row.y : row.x;
+  const cross = down ? x : y,
+    target = down ? row.x + row.w / 2 : cy;
+  const trunk = out + stemLength(end - out);
+  const dropLead = end - trunk;
+  const forward = down ? 'V' : 'H',
+    sideways = down ? 'H' : 'V';
+  const start = `M${x},${y}`;
+  if (cross === target) return { path: `${start} ${forward}${end}`, dropLead };
+
+  const r = Math.min(
+    map.edge.radius,
+    Math.abs(trunk - out),
+    Math.abs(dropLead),
+    Math.abs(target - cross) / 2,
+  );
+  const along = Math.sign(end - out) * r,
+    turn = Math.sign(target - cross) * r;
+  const point = (a: number, b: number) => (down ? `${b},${a}` : `${a},${b}`);
+  const path = [
+    start,
+    forward + (trunk - along),
+    `Q${point(trunk, cross)} ${point(trunk, cross + turn)}`,
+    sideways + (target - turn),
+    `Q${point(trunk, target)} ${point(trunk + along, target)}`,
+    forward + end,
+  ].join(' ');
+  return { path, dropLead };
 }
 
 export function connections(nodes: LayoutNode[], arrangement: Arrangement) {
   const byId = new Map(nodes.map((row) => [row.node.id, row]));
   return nodes.flatMap((row) => {
     const parent = row.parentId && byId.get(row.parentId);
-    return parent ? [{ row, path: connection(parent, row, arrangement) }] : [];
+    return parent
+      ? [
+          {
+            row,
+            first: parent.node.children[0]?.id === row.node.id,
+            last: parent.node.children.at(-1)?.id === row.node.id,
+            ...connection(parent, row, arrangement),
+          },
+        ]
+      : [];
   });
 }
 /** Fit the controls on the two outward edges without changing any card or scroll extent. */
@@ -264,12 +299,23 @@ export function handleSizes(
   zoom: number,
 ) {
   const max = styleTokens.size.controlSmall;
+  const clearance = map.stroke / 2 + styleTokens.space.small / zoom;
   const midX = row.x + row.w / 2,
     midY = row.y + row.h / 2;
   let right: number = max,
     below: number = max;
   for (const n of nodes) {
     if (n === row) continue;
+    if (arrangement === 'right' && n.parentId === row.node.id && n.y + n.h / 2 !== midY) {
+      const stem = stemLength(n.x - row.x - row.w);
+      // Keep the whole button before the first bend, including the edge stroke.
+      right = Math.min(right, Math.max(map.minExtent, stem - Math.max(map.edge.radius, clearance)));
+    }
+    if (arrangement === 'down' && n.depth === 1 && n.x >= row.x + row.w) {
+      // Its stacked descendants can leave the column edge clear of cards
+      // while the adjacent chapter's spine still runs beside this button.
+      right = Math.min(right, n.x + map.edge.downInset - (row.x + row.w) - clearance);
+    }
     if (n.x >= row.x + row.w && n.y < midY + max / 2 && n.y + n.h > midY - max / 2)
       right = Math.min(right, n.x - row.x - row.w);
     if (n.y >= row.y + row.h && n.x < midX + max / 2 && n.x + n.w > midX - max / 2)

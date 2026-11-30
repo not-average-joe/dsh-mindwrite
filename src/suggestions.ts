@@ -1,3 +1,4 @@
+import { applyPatch, treePatch, validatePatch, type TreePatch } from './history.ts';
 import {
   checkParagraphChange,
   naturalParagraphs,
@@ -18,6 +19,30 @@ import {
 } from './model.ts';
 
 const addition = z.object({ node: nodeInputSchema, beforeId: z.string().optional() });
+// A swap has two equally valid tree diffs. Keep the named operation's subject
+// in the review receipt so the preview can show the author's actual move.
+const structureEffect = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('move'), id: z.string() }),
+  z.object({ kind: z.literal('split'), id: z.string() }),
+  z.object({ kind: z.literal('merge'), id: z.string(), targetId: z.string() }),
+]);
+export type StructureEffect = z.infer<typeof structureEffect>;
+export function structureEffects(ops: Operation[], intent?: 'split' | 'merge') {
+  const updated = new Set(ops.flatMap((op) => (op.type === 'update' ? [op.id] : [])));
+  const parents = new Set(ops.flatMap((op) => (op.type === 'add' ? [op.parentId] : [])));
+  const effects: StructureEffect[] = [];
+  for (const op of ops) {
+    if (op.type === 'move') effects.push({ kind: 'move', id: op.id });
+    if (op.type === 'add' && intent === 'split' && (parents.size === 1 || updated.has(op.parentId)))
+      effects.push({ kind: 'split', id: op.parentId });
+    if (op.type === 'merge')
+      for (const id of op.ids)
+        if (id !== op.targetId) effects.push({ kind: 'merge', id, targetId: op.targetId });
+    if (intent === 'merge' && op.type === 'delete' && updated.size === 1)
+      effects.push({ kind: 'merge', id: op.id, targetId: [...updated][0] });
+  }
+  return effects;
+}
 export const suggestionSchema = z.discriminatedUnion('field', [
   z.object({
     id: z.string(),
@@ -27,6 +52,30 @@ export const suggestionSchema = z.discriminatedUnion('field', [
     paragraphs: z.array(z.number().int().positive()).min(1).optional(),
     before: z.string(),
     after: z.string(),
+  }),
+  z.object({
+    id: z.string(),
+    title: z.string(),
+    field: z.literal('structure'),
+    locations: z
+      .array(
+        z.object({
+          id: z.string(),
+          parentId: z.string().nullable(),
+          children: z.array(z.string()).optional(),
+        }),
+      )
+      .max(3000),
+    version: z.number().int().positive().optional(),
+    patch: z.custom<TreePatch>((value) => {
+      try {
+        validatePatch(value as TreePatch);
+        return (value as TreePatch).changes.length > 0;
+      } catch {
+        return false;
+      }
+    }),
+    effects: z.array(structureEffect).max(9000).optional(),
   }),
   z.object({
     id: z.string(),
@@ -97,7 +146,21 @@ export function reviewProgressText(template: string, progress: ReviewProgress) {
     .replace('{unchanged}', String(progress.unchanged));
 }
 
-export function conflictReason(entry: Suggestion, current?: MindNode) {
+export function inspectStructure(
+  entry: Extract<Suggestion, { field: 'structure' }>,
+  current?: MindNode,
+  root?: MindNode,
+) {
+  if (!current || !root) return { reason: 'missingNode' as const };
+  try {
+    return { adoptedRoot: applyStructure(root, entry) };
+  } catch {
+    return { reason: 'changedChildren' as const };
+  }
+}
+
+export function conflictReason(entry: Suggestion, current?: MindNode, root?: MindNode) {
+  if (entry.field === 'structure') return inspectStructure(entry, current, root).reason;
   if (entry.field === 'body' && entry.paragraphs) {
     try {
       checkParagraphChange(entry.before, entry.after, entry.paragraphs);
@@ -118,6 +181,44 @@ export function conflictReason(entry: Suggestion, current?: MindNode) {
       : undefined;
   }
   return (current[entry.field] ?? '') !== entry.before ? 'changedField' : undefined;
+}
+
+export function applyStructure(root: MindNode, entry: Extract<Suggestion, { field: 'structure' }>) {
+  const rows = new Map(flatten(root).map((r) => [r.node.id, r]));
+  for (const { id, parentId, children } of entry.locations) {
+    const row = rows.get(id);
+    if (
+      !row ||
+      (row.parent?.id ?? null) !== parentId ||
+      (children &&
+        (children.length !== row.node.children.length ||
+          children.some((id, i) => id !== row.node.children[i].id)))
+    )
+      throw new MindError(
+        'CONFLICT',
+        '生成建议后，引用范围或下级结构已经改变。请重新核对整组结构。',
+      );
+  }
+  return applyPatch(root, entry.patch, true);
+}
+
+export function structureOverlaps(a: Suggestion, b: Suggestion) {
+  if (a.field !== 'structure' && b.field !== 'structure') return false;
+  const affected = (e: Suggestion) => {
+    if (e.field !== 'structure') return [e.id];
+    const ids = new Set<string>();
+    for (const { id, before, after } of e.patch.changes) {
+      ids.add(id);
+      if (!before || !after) continue;
+      const oldPositions = new Map(before.children.map((child, index) => [child, index]));
+      after.children.forEach((child, index) => {
+        if (oldPositions.get(child) !== index) ids.add(child);
+      });
+    }
+    return [...ids];
+  };
+  const ids = new Set(affected(a));
+  return affected(b).some((id) => ids.has(id));
 }
 
 export interface Adoption {
@@ -151,6 +252,7 @@ export function planBulkReview(
   const active = new Set(revising.map((pin) => reviewKey(pin.batchId, pin.id)));
   const skipped = { conflict: 0, hand: 0, revising: 0 };
   const accepted = new Map<string, Suggestion[]>();
+  const structures = [...available.values()].filter((e) => e.field === 'structure');
   const seen = new Set<string>();
   const exclusions = new Map<string, SkipReason>();
   for (const target of targets) {
@@ -165,7 +267,10 @@ export function planBulkReview(
       !entry ||
       target.skip ||
       digestOf(entry) !== target.digest ||
-      conflictReason(entry, nodes.get(entry.id)) ||
+      conflictReason(entry, nodes.get(entry.id), root) ||
+      (entry.field === 'structure' ? [...available.values()] : structures).some(
+        (other) => other !== entry && structureOverlaps(entry, other),
+      ) ||
       fields
         .get(reviewKey(entry.id, entry.field))!
         .some(
@@ -195,7 +300,10 @@ export function suggestedEntries(
   scope: Scope,
   original: MindNode,
   preview: MindNode,
+  effects?: StructureEffect[],
 ): Suggestion[] {
+  if (scope.structureIds && !scope.revisions)
+    return rangeEntries(scope, original, preview, effects);
   const before = new Map(flatten(original).map(({ node }) => [node.id, node]));
   const after = new Map(flatten(preview).map(({ node }) => [node.id, node]));
   const entries: Suggestion[] = [];
@@ -204,16 +312,11 @@ export function suggestedEntries(
       next = after.get(id)!;
     if (scope.mode === 'expand') {
       const originalIds = node.children.map((n) => n.id);
-      const additions = next.children.flatMap((child, i) =>
-        before.has(child.id)
-          ? []
-          : [
-              {
-                node: toInput(child),
-                beforeId: next.children.slice(i + 1).find((n) => before.has(n.id))?.id,
-              },
-            ],
-      );
+      const additions = next.children.flatMap((child, i) => {
+        if (before.has(child.id)) return [];
+        const beforeId = next.children.slice(i + 1).find((n) => before.has(n.id))?.id;
+        return [{ node: toInput(child), ...(beforeId !== undefined && { beforeId }) }];
+      });
       if (additions.length)
         entries.push({
           id,
@@ -240,6 +343,79 @@ export function suggestedEntries(
   }
   return entries;
 }
+/** A structural change and its companion text edits travel as one receipt, including its preview IDs. */
+function rangeEntries(
+  scope: Scope,
+  original: MindNode,
+  preview: MindNode,
+  effects?: StructureEffect[],
+): Suggestion[] {
+  const patch = treePatch(original, preview);
+  if (!patch.changes.length) return [];
+  const fields = ['title', 'body', 'note'] as const;
+  const entries: Suggestion[] = [];
+  for (const { id, before, after } of patch.changes) {
+    if (!before || !after || JSON.stringify(before.children) !== JSON.stringify(after.children))
+      break;
+    const changed = fields.filter((key) => before[key] !== after[key]);
+    if (changed.length !== 1) break;
+    const field = changed[0];
+    const paragraphs =
+      field === 'body'
+        ? scope.paragraphs?.filter((p) => p.nodeId === id).map((p) => p.ordinal)
+        : undefined;
+    entries.push({
+      id,
+      title: before.title,
+      field,
+      before: before[field] ?? '',
+      after: after[field] ?? '',
+      ...(paragraphs?.length && { paragraphs }),
+    });
+  }
+  if (entries.length === patch.changes.length) return entries;
+  const changed = new Set(patch.changes.filter((c) => c.before).map((c) => c.id));
+  const rows = flatten(original);
+  const rowById = new Map(rows.map((r) => [r.node.id, r]));
+  const parentOf = (id: string) => rowById.get(id)?.parent?.id;
+  const first = rows.find(({ node }) => changed.has(node.id))!;
+  let anchorPath = first.path.split('/');
+  for (const row of rows) {
+    if (!changed.has(row.node.id)) continue;
+    const parts = row.path.split('/');
+    let i = 0;
+    while (i < anchorPath.length && anchorPath[i] === parts[i]) i++;
+    anchorPath = anchorPath.slice(0, i);
+  }
+  const anchor = rows.find(({ path }) => path === anchorPath.join('/'))!.node;
+  const granted = new Set(scope.structureIds);
+  const tracked = new Set<string>();
+  for (const id of new Set([...granted, ...changed])) {
+    let cursor: string | undefined = id;
+    while (cursor && !tracked.has(cursor)) {
+      tracked.add(cursor);
+      cursor = parentOf(cursor);
+    }
+  }
+  const locations = rows
+    .filter(({ node }) => tracked.has(node.id))
+    .map(({ node, parent }) => ({
+      id: node.id,
+      parentId: parent?.id ?? null,
+      ...(granted.has(node.id) && { children: node.children.map((c) => c.id) }),
+    }));
+  return [
+    {
+      id: anchor.id,
+      title: anchor.title,
+      field: 'structure',
+      locations,
+      patch,
+      ...(effects?.length && { effects }),
+    },
+  ];
+}
+
 export function mergeBatches(queues: SuggestionBatch[][]) {
   const merged = new Map<string, SuggestionBatch>();
   const conflicts = new Set<string>();
@@ -277,6 +453,7 @@ export function pendingBatches(batches: SuggestionBatch[], done?: Adoption, othe
     : batches.filter((b) => b !== batch);
 }
 export function proposalValue(entry: Suggestion, edit?: SuggestionEdit): SuggestionEdit {
+  if (entry.field === 'structure') throw new MindError('SUGGESTION', '请整组采用或放弃结构建议');
   if (entry.field === 'body' && entry.paragraphs)
     return edit ?? paragraphSelection(entry.after, entry.paragraphs);
   return edit ?? (entry.field === 'children' ? entry.additions.map((a) => a.node) : entry.after);
@@ -292,6 +469,7 @@ export function adoptionOperations(
     new MindError('CONFLICT', '生成建议后，该处原文已有修改。请保留现稿并重新生成建议。');
   const bodies = new Map<string, string>();
   return entries.flatMap<Operation>((e) => {
+    if (e.field === 'structure') throw new MindError('SUGGESTION', '请整组处理结构建议');
     const current = find(root, e.id);
     const value = proposalValue(e, edit);
     if (e.field !== 'children') {

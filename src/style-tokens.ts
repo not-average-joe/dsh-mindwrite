@@ -64,6 +64,9 @@ const scopeColors = {
     'color-mix(in srgb, var(--status-conflict-bar) 30%, transparent)',
   ),
   'mw-feedback-warn-border': role('color-mix(in srgb, var(--status-pending-bar) 30%, transparent)'),
+  'mw-structure-tint': role('color-mix(in srgb, var(--mw-brand) 5%, transparent)'),
+  'mw-structure-teal': role('#167181', '#78C6CC'),
+  'mw-structure-teal-bg': role('#EDF8F7', '#1B3033'),
   'mw-diff-delete': role('#A82820', '#F2A09B'),
   'mw-diff-delete-bg': role('rgba(217,60,52,.10)', 'rgba(229,100,100,.14)'),
   'mw-diff-insert': role('#1C43AE', '#AAC9FF'),
@@ -113,7 +116,7 @@ const softColors = {
     host('alias-border-l2', 'rgba(255,255,255,.08)'),
   ),
   'mw-border-input': role('#7C8798', '#8C96A6'),
-  /* Border for selectable controls. */
+  /* Outline borders */
   'mw-border-choice': role('#8992A0', '#717988'),
   'mw-hover': role(
     host('alias-interactive-bg-hover', 'rgba(38,49,72,.06)'),
@@ -126,6 +129,28 @@ const softColors = {
   ),
   'mw-fg-muted': role('#5E6878', '#A3ACBA'),
   'mw-brand': role('#2655D1', '#73A4FF'),
+  /* Map and outline numbering, soft card style. */
+  'mw-number-chapter-fg': role('#1A3FA8', '#A6C8FF'),
+  'mw-number-chapter-bg': role('#E0EAFF', '#223557'),
+  'mw-number-chapter-border': role('#AFC7FA', '#416299'),
+  'mw-number-chapter-fg-hover': role('#163694', '#B5D2FF'),
+  'mw-number-chapter-bg-hover': role('#D5E3FF', '#294069'),
+  'mw-number-chapter-border-hover': role('#98B7F8', '#5075B3'),
+  'mw-number-chapter-fg-selected': role('#143187', '#BDD7FF'),
+  'mw-number-chapter-bg-selected': role('#D1E0FF', '#2D4775'),
+  'mw-number-chapter-border-selected': role('#8AAEF6', '#5D86CC'),
+  'mw-number-chapter-bg-pending': role('#E4EDFF', '#24375A'),
+  'mw-number-chapter-border-pending': role('#B2C9F8', '#45669C'),
+  'mw-number-section-fg': role('#234EC4', '#8FB8FF'),
+  'mw-number-section-bg': role('#EFF4FF', '#1E293D'),
+  'mw-number-section-fg-hover': role('#1D44B0', '#9EC2FF'),
+  'mw-number-section-bg-hover': role('#E5EEFF', '#25334C'),
+  'mw-number-section-fg-selected': role('#1A3FA8', '#A8C8FF'),
+  'mw-number-section-bg-selected': role('#DFE9FE', '#283A5A'),
+  'mw-number-section-bg-pending': role('#F1F5FF', '#212D42'),
+  'mw-number-item-fg': role('#38548C', '#8BA4CC'),
+  'mw-number-item-fg-hover': role('#2C467A', '#9CB3D8'),
+  'mw-number-item-fg-selected': role('#24417D', '#9BB4DB'),
   // Dark primary keeps white type legible. Channel offsets derive the button fill from the accent.
   'mw-brand-btn': role(
     alias('mw-brand'),
@@ -228,6 +253,7 @@ const softStyle = {
     main: 6,
     small: 6,
     button: 8,
+    number: 5,
     card: 10,
     panel: 12,
     pill: 999,
@@ -239,13 +265,12 @@ const softStyle = {
     promptMax: 120,
     outlineColumn: 960,
     dotPitch: 20,
-    /* Fullscreen writing panel. */
+    /* Fullscreen AI dock */
     dockPanel: 780,
   },
   manuscript: {
     widths: [216, 226, 316],
     columnGap: 52,
-    curveTension: 0.52,
     corner: 6,
     portRadius: 2,
     checkSize: 18,
@@ -291,6 +316,28 @@ const typesetColors = {
   ),
   'mw-fg-muted': role('#625F58', '#A3A098'),
   'mw-brand': role('#254C82', '#7CA8EB'),
+  /* Map and outline numbering, typeset style. */
+  'mw-number-chapter-fg': role('#1A3A69', '#A5C7F7'),
+  'mw-number-chapter-bg': role('#DCE6F3', '#21324B'),
+  'mw-number-chapter-border': role('#B1C5DF', '#3E5980'),
+  'mw-number-chapter-fg-hover': role('#163159', '#B4D1FA'),
+  'mw-number-chapter-bg-hover': role('#D0DDF0', '#283D5B'),
+  'mw-number-chapter-border-hover': role('#9DB5D6', '#4C6B99'),
+  'mw-number-chapter-fg-selected': role('#142D52', '#BDD7FC'),
+  'mw-number-chapter-bg-selected': role('#CDDCEF', '#2C4366'),
+  'mw-number-chapter-border-selected': role('#8FAAD0', '#5A7EB0'),
+  'mw-number-chapter-bg-pending': role('#E2EAF5', '#23344E'),
+  'mw-number-chapter-border-pending': role('#B5C8E0', '#425E85'),
+  'mw-number-section-fg': role('#24497D', '#8EB5EE'),
+  'mw-number-section-bg': role('#ECF1F8', '#1B2638'),
+  'mw-number-section-fg-hover': role('#1E3E6C', '#9DC0F3'),
+  'mw-number-section-bg-hover': role('#E2EAF4', '#223147'),
+  'mw-number-section-fg-selected': role('#1B3A66', '#A7C7F6'),
+  'mw-number-section-bg-selected': role('#DDE7F4', '#263854'),
+  'mw-number-section-bg-pending': role('#EFF3F9', '#1E2A3D'),
+  'mw-number-item-fg': role('#3B5578', '#8FA6C7'),
+  'mw-number-item-fg-hover': role('#2F4869', '#9FB4D3'),
+  'mw-number-item-fg-selected': role('#284366', '#9DB4D4'),
   'mw-brand-btn': role(
     host('alias-button-primary-fill', '#1C1B19'),
     host('alias-button-primary-fill', '#ECEBE6'),
@@ -395,6 +442,7 @@ const typesetStyle = {
     main: 6,
     small: 6,
     button: 6,
+    number: 4,
     card: 14,
     panel: 10,
     pill: 999,
@@ -406,13 +454,12 @@ const typesetStyle = {
     promptMax: 120,
     outlineColumn: 720,
     dotPitch: 20,
-    /* Fullscreen writing panel. */
+    /* Fullscreen AI dock */
     dockPanel: 720,
   },
   manuscript: {
     widths: [216, 226, 316],
     columnGap: 52,
-    curveTension: 0.52,
     corner: 6,
     portRadius: 1,
     checkSize: 18,
@@ -454,7 +501,9 @@ export const styleTokens = {
     focus: 2,
     bar: 3,
     hoverOffset: 5,
-    numberColumn: 42,
+    numberMapPad: 7,
+    numberSectionPad: 6,
+    numberOutlineLine: type.body.line,
     summaryGap: 10,
     panelInset: 10,
   },
@@ -467,6 +516,9 @@ export const styleTokens = {
     fade: 150,
     spin: 1000,
     panel: 200,
+    stagger: 50,
+    group: 400,
+    retreatStagger: 20,
     badge: 220,
     sweep: 1600,
     breathe: 1400,
@@ -517,7 +569,7 @@ export const styleTokens = {
     documentDrawer: 420,
     readingColumn: 480,
     editorFallback: 620,
-    /* Fullscreen writing panel. */
+    /* Fullscreen AI dock */
     footerSlot: 56,
     dockMinHeight: 560,
   },
@@ -550,6 +602,7 @@ export const styleTokens = {
     fitInset: 2 * space.large,
     initialWidth: 359,
     denseAbove: 80,
+    spineViewports: 3,
     hideLabelsBelow: 0.2,
     card: {
       border: 1,
@@ -573,7 +626,7 @@ export const styleTokens = {
       narrowWidths: [146, 136, 180],
       narrowMinHeights: [62, 66, 46],
       columnGap: softStyle.manuscript.columnGap,
-      narrowGap: space.large,
+      narrowGap: space.page,
       chapterGap: space.page,
       rowGap: space.large,
       denseGap: 2,
@@ -589,7 +642,6 @@ export const styleTokens = {
       rootGap: 64,
       chapterGap: space.section,
       rowGap: space.section,
-      bend: space.large,
     },
     directory: {
       indent: space.gutter,
@@ -601,7 +653,7 @@ export const styleTokens = {
     edge: {
       directoryInset: 8,
       downInset: space.regular,
-      tension: softStyle.manuscript.curveTension,
+      stem: space.page,
       radius: softStyle.manuscript.corner,
     },
   },
@@ -696,10 +748,13 @@ export function compileStyle(source: string): string {
     (Object.keys(editorStyles) as (keyof typeof editorStyles)[])
       .map((style) => theme(style, 'light') + theme(style, 'dark'))
       .join('') +
-    `.mw-input-dock {\n${shared.join('\n')}\n  --mw-tray-shadow: var(--dsw-elevation-panel, var(--shadow-floating));\n}\n` +
+    `.mw-import-dialog, .mw-input-dock {\n${shared.join('\n')}\n  --mw-tray-shadow: var(--dsw-elevation-panel, var(--shadow-floating));\n}\n` +
     (Object.keys(editorStyles) as (keyof typeof editorStyles)[])
       .map((style) =>
-        (theme(style, 'light') + theme(style, 'dark')).replaceAll('.mw-app[', '.mw-input-dock['),
+        (theme(style, 'light') + theme(style, 'dark')).replaceAll(
+          '.mw-app[',
+          ':is(.mw-import-dialog, .mw-input-dock)[',
+        ),
       )
       .join('') +
     chat(false) +

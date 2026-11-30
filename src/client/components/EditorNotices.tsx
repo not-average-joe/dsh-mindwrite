@@ -49,6 +49,12 @@ function ResultNotice({ editor: c, revealSession }: Props) {
           <NamedResult template={c.t('dropMoved')} name={f.title} />
         </Notice>
       );
+    case 'renumbered':
+      return (
+        <Notice {...shared} kind="undoable" icon="reorder" actions={undo(f.token)}>
+          {c.t('originalRenumberDone')}
+        </Notice>
+      );
     case 'deleted': {
       const count = c.t('deletedCount').replace('{n}', String(f.nodeCount));
       const withPending = c
@@ -64,23 +70,20 @@ function ResultNotice({ editor: c, revealSession }: Props) {
     }
     case 'review': {
       const s = c.reviewSummary;
-      if (!s || c.aiReviewCount || c.locked) return null;
+      if (!s || s.structure || c.aiReviewCount || c.locked) return null;
       return (
         <Notice
           {...shared}
           kind="undoable"
-          icon="check"
-          tone="success"
+          icon={s.adopted ? 'check' : 'close'}
+          tone={s.adopted ? 'success' : 'neutral'}
           actions={
             s.historyIds.length > 0 && (
               <ActionButton
                 editor={c}
                 label="undoReview"
                 title={c.t('undoLater')}
-                disabled={
-                  c.snapshot?.undoAdoptionId !== s.historyIds.at(-1) ||
-                  c.snapshot?.token !== s.token
-                }
+                disabled={!c.canUndoReview}
                 action={c.undoReview}
               />
             )
@@ -248,7 +251,7 @@ function ErrorNotice({ editor: c }: WithEditor) {
 
 export function EditorNotices({ editor, revealSession }: Props) {
   return (
-    <NoticeRegion hasDock={!!editor.snapshot}>
+    <NoticeRegion hasDock={!!editor.snapshot} outline={editor.navigation.view === 'outline'}>
       <ResultNotice key={editor.feedback?.id} editor={editor} revealSession={revealSession} />
       <ErrorNotice editor={editor} />
     </NoticeRegion>

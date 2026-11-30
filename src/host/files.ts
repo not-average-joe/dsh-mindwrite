@@ -6,6 +6,10 @@ import type { SandboxExecutionPolicy } from '@deepseek-ai/dsh-sandbox';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { dirname, relative, sep } from 'node:path';
 import { constants } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import type {} from '@deepseek-ai/dsh-office-kit';
+import type { OfficeSourceKey } from '@deepseek-ai/dsh-office-kit/types';
+import { DOCX_LIMITS } from '../docx-safety.ts';
 import { open } from 'node:fs/promises';
 import type {} from '@deepseek-ai/dsh-session-query';
 import { importSummary, warningExcerpts, type ImportResult } from '../import.ts';
@@ -24,6 +28,11 @@ import {
 } from '../filenames.ts';
 
 const badgeCache = new WeakMap<Snapshot, string[]>();
+export class ImportNameConflict extends Error {
+  constructor(readonly existingPath: string) {
+    super(existingPath);
+  }
+}
 export function snapshotView(s: Snapshot, path: string, includeImportNumbering = true) {
   const d = s.document;
   const latest = d.history.at(-1);
@@ -44,6 +53,8 @@ export function snapshotView(s: Snapshot, path: string, includeImportNumbering =
     root: d.root,
     ...(d.documentType !== undefined && { documentType: d.documentType }),
     ...(d.numberingScheme !== undefined && { numberingScheme: d.numberingScheme }),
+    ...(d.originalNumbering && { originalNumbering: d.originalNumbering }),
+    ...(d.sourceFile && { sourceFile: d.sourceFile }),
     ...(includeImportNumbering && d.importNumbering && { importNumbering: d.importNumbering }),
     expansionDefault: d.expansionDefault ?? 'one',
     hasSource: !!d.sourceRoot,
@@ -65,7 +76,7 @@ export function snapshotView(s: Snapshot, path: string, includeImportNumbering =
     adoptedIds,
     ...(restored && { redoDeletion: { group: redo.id, target: restored.id } }),
     canUndo: d.cursor > 0,
-    canRedo: d.cursor < d.history.length,
+    canRedo: !!s.structureRedo || d.cursor < d.history.length,
     lastAi: d.history[d.cursor - 1]?.label === 'AI',
     ...(d.history[d.cursor - 1]?.label === 'AI' && { undoAdoptionId: d.history[d.cursor - 1].id }),
   };
@@ -321,14 +332,17 @@ export function createFiles(ctx: Context) {
     requests.getStore()?.set(sessionId, pending);
     return pending;
   }
-  async function resolve(sessionId: string, path: string) {
+  async function resolveTarget(sessionId: string, path: string) {
     const cwd = await workspace(sessionId);
     const root = await ctx.fs.resolve(cwd);
     const target = await ctx.fs.resolve(path, { cwd });
     if (!ctx.fs.contains(root, target) || ctx.fs.fileUrl(root) === ctx.fs.fileUrl(target)) {
       throw new MindError('PATH', '文件必须位于当前工作区内');
     }
-    return ctx.fs.processPath(target);
+    return target;
+  }
+  async function resolve(sessionId: string, path: string) {
+    return ctx.fs.processPath(await resolveTarget(sessionId, path));
   }
   async function internalPath(sessionId: string, name: string, backup = false) {
     const root = await ctx.fs.resolve(await workspace(sessionId));
@@ -476,23 +490,42 @@ export function createFiles(ctx: Context) {
     await invalidateFiles(sessionId);
     return snapshotView(s, path);
   }
-  async function importFile(sessionId: string, filename: string, result: ImportResult) {
+  async function importFile(
+    sessionId: string,
+    filename: string,
+    result: ImportResult,
+    askOnConflict = false,
+    sourceFile?: import('../document-profile.ts').SourceFile,
+    freezeOriginal?: () => Promise<string>,
+  ) {
     if (store.scopes.has(sessionId)) throw new MindError('SCOPE_VIOLATION', '选区操作不能导入文稿');
     for (let attempt = 1; attempt <= 10000; attempt++) {
       const suffix = (attempt === 1 ? '' : '-' + attempt) + '.导图.json';
       const path = cleanFilename(filename, MAX_FILENAME_BYTES - Buffer.byteLength(suffix)) + suffix;
       let snapshot;
       try {
+        const key = await resolve(sessionId, path);
+        if (freezeOriginal && (await ctx.fs.stat(await ctx.fs.resolve(key))))
+          throw new MindError('EXISTS', '同名文件已存在');
         snapshot = await store.import(
-          await resolve(sessionId, path),
+          key,
           result.root,
           result.report,
           sessionId,
-          { documentType: result.documentType, numberingScheme: result.numberingScheme },
+          {
+            documentType: result.documentType,
+            numberingScheme: result.numberingScheme,
+            ...(result.originalNumbering && { originalNumbering: result.originalNumbering }),
+            ...(sourceFile && { sourceFile }),
+            ...(freezeOriginal && { originalMapDigest: await freezeOriginal() }),
+          },
           result.importNumbering,
         );
       } catch (error) {
-        if ((error as MindError).code === 'EXISTS') continue;
+        if ((error as MindError).code === 'EXISTS') {
+          if (askOnConflict) throw new ImportNameConflict(path);
+          continue;
+        }
         throw error;
       }
       await setCurrent(sessionId, path);
@@ -508,43 +541,148 @@ export function createFiles(ctx: Context) {
     }
     throw new MindError('EXISTS', '同名文稿过多，请更改名称后重试');
   }
+  async function originalAsset(
+    sessionId: string,
+    digest: string,
+    kind: 'docx' | 'json',
+    bytes?: Buffer,
+  ) {
+    if (!/^[a-f0-9]{64}$/u.test(digest)) throw new MindError('FILE', '原稿摘要无效。');
+    const key = await internalPath(sessionId, `original-${digest}.${kind}`);
+    return store.serial(key, async () => {
+      const target = await ctx.fs.resolve(key);
+      if (!(await ctx.fs.stat(target))) {
+        if (!bytes) return undefined;
+        if (token(bytes) !== digest) throw new MindError('FILE', '原稿副本摘要不符。');
+        try {
+          if (kind === 'docx')
+            await writeBinaryExclusive(ctx, target, bytes, await policy(sessionId));
+          else
+            await ctx.fs.writeText(
+              target,
+              bytes.toString('utf8'),
+              { kind: 'createIfAbsent' },
+              undefined,
+              await policy(sessionId),
+            );
+        } catch (error) {
+          if (
+            !['FS_ALREADY_EXISTS', 'FS_NOT_OBSERVED', 'EEXIST'].includes(
+              (error as { code: string }).code,
+            )
+          )
+            throw error;
+        }
+      }
+      const content = Buffer.from(
+        await ctx.fs.readBytes(
+          target,
+          undefined,
+          kind === 'docx' ? DOCX_LIMITS.compressed : maxBytes,
+        ),
+      );
+      if (token(content) !== digest)
+        throw new MindError(
+          'ORIGINAL_DAMAGED',
+          '原稿基线或映射校验失败，请从备份恢复 .mindwrite 文件夹。',
+        );
+      return content;
+    });
+  }
+  async function wordToPdf(sessionId: string, word: Buffer, signal: AbortSignal) {
+    const kit = ctx.get('officeKit');
+    if (!kit)
+      throw new MindError(
+        'PDF_UNAVAILABLE',
+        '宿主未启用 Office 转换服务。可先导出 Word，再在 Word 中另存为 PDF。',
+      );
+    const key = await internalPath(sessionId, `pdf-input-${randomUUID()}.docx`);
+    const target = await ctx.fs.resolve(key);
+    const sandboxPolicy = await policy(sessionId);
+    const versionOnDisk = await writeBinaryExclusive(ctx, target, word, sandboxPolicy);
+    try {
+      const version = token(word);
+      const result = await kit.convert(
+        {
+          extension: 'docx',
+          priority: 'foreground',
+          source: {
+            key: JSON.stringify([sessionId, key]) as OfficeSourceKey,
+            bytes: word.length,
+            version,
+            async read(readSignal, maxBytes) {
+              const bytes = await ctx.fs.readBytes(target, readSignal, maxBytes);
+              return { bytes, version: token(bytes) };
+            },
+          },
+        },
+        signal,
+      );
+      const pdf = Buffer.from(result.pdf);
+      if (!pdf.subarray(0, 5).equals(Buffer.from('%PDF-'))) throw new Error('invalid-output');
+      return { bytes: pdf, missingFonts: result.missingFonts };
+    } catch (error) {
+      signal.throwIfAborted();
+      throw new MindError(
+        'PDF_CONVERSION',
+        `宿主未能将 Word 转成 PDF（${(error as { code?: string }).code ?? '转换失败'}）。可先导出 Word，在本机另存为 PDF。`,
+      );
+    } finally {
+      await ctx.fs
+        .deleteFile(target, { version: versionOnDisk }, undefined, sandboxPolicy)
+        .catch((error) => {
+          ctx.logger.warn(`PDF 转换临时文件未能按版本清理：${key}（${String(error)}）`);
+        });
+    }
+  }
   async function exportFile(
     sessionId: string,
     title: string,
-    format: 'docx' | 'md',
+    format: 'docx' | 'pdf' | 'md',
     bytes: Buffer,
+    useExactName = false,
   ) {
-    return saveUniqueExport(title, format, async (filename) => {
-      const sandboxPolicy = await policy(sessionId);
-      const target = await ctx.fs.resolve(await resolve(sessionId, filename));
-      try {
-        if (format === 'md')
-          await ctx.fs.writeText(
-            target,
-            bytes.toString('utf8'),
-            { kind: 'createIfAbsent' },
-            undefined,
-            sandboxPolicy,
-          );
-        else await writeBinaryExclusive(ctx, target, bytes, sandboxPolicy);
-        return true;
-      } catch (error) {
-        if (
-          ['EEXIST', 'FS_ALREADY_EXISTS', 'FS_NOT_OBSERVED'].includes(
-            (error as { code?: string }).code ?? '',
+    return saveUniqueExport(
+      title,
+      format,
+      async (filename) => {
+        const sandboxPolicy = await policy(sessionId);
+        const target = await ctx.fs.resolve(await resolve(sessionId, filename));
+        try {
+          if (format === 'md')
+            await ctx.fs.writeText(
+              target,
+              bytes.toString('utf8'),
+              { kind: 'createIfAbsent' },
+              undefined,
+              sandboxPolicy,
+            );
+          else await writeBinaryExclusive(ctx, target, bytes, sandboxPolicy);
+          return true;
+        } catch (error) {
+          if (
+            ['EEXIST', 'FS_ALREADY_EXISTS', 'FS_NOT_OBSERVED'].includes(
+              (error as { code?: string }).code ?? '',
+            )
           )
-        )
-          return false;
-        throw error;
-      }
-    });
+            return false;
+          throw error;
+        }
+      },
+      undefined,
+      useExactName,
+    );
   }
   return {
     store,
+    originalAsset,
+    wordToPdf,
     workspace,
     forgetWorkspace,
+    resolveTarget,
     resolve,
     currentPath,
+    workspacePath,
     setCurrent,
     keyOf,
     files,

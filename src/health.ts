@@ -174,7 +174,7 @@ export function documentHealth(
       const words = [
         ...new Set(text.match(/必须|不准|不能|(?<!需|只|主|将|想|重)要(?!求|素|点|件|旨)/g) ?? []),
       ];
-      if (words.length)
+      if (words.length && !profile.originalNumbering)
         add(
           node,
           'modal-word',
@@ -210,13 +210,16 @@ export function documentHealth(
         node.title.replace(explicit[0], `第${chinese(current.number)}条`),
       );
   }
-  if (report?.issues.some((issue) => ['missing-article', 'duplicate-article'].includes(issue.code)))
+  if (
+    !profile.originalNumbering &&
+    report?.issues.some((issue) => ['missing-article', 'duplicate-article'].includes(issue.code))
+  )
     add(
       root,
       'source-number',
       '导入原条号存在缺号或重复，现稿已按连续编号显示；请结合导入报告核对原文对应关系',
     );
-  for (const ref of checkReferences(root))
+  for (const ref of checkReferences(root, !!profile.originalNumbering))
     if (ref.status !== 'resolved')
       result.push({
         id: `reference:${ref.sourceId}:${ref.reference.id}`,

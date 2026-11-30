@@ -1,4 +1,10 @@
-import type { Numbering, TitleNumbering } from './document-profile.ts';
+import type {
+  Numbering,
+  OriginalNumbering,
+  TitleNumbering,
+  WordAlphabet,
+  WordOrdinalStyle,
+} from './document-profile.ts';
 import type { MindNode } from './model.ts';
 import type { SourceNumber } from './metadata.ts';
 
@@ -107,6 +113,7 @@ export interface NumberedTitle {
   prefix: string;
   sourcePrefix: string;
   importPrefix?: string;
+  original?: true;
   title: string;
   heading: string;
   label: string;
@@ -155,6 +162,88 @@ export function readMarker(raw: string): ImportMarker | undefined {
   }
   const space = /^[^\S\r\n]*/u.exec(text.slice(marker.length))![0];
   return { family, level, path: numbers, marker, prefix: marker + space };
+}
+
+export function isWordAlphabet(format: string): format is WordAlphabet {
+  return ['upperLetter', 'lowerLetter', 'upperRoman', 'lowerRoman'].includes(format);
+}
+export function wordAlphabet(
+  number: number,
+  format: WordAlphabet,
+  sourceOrder = true,
+): string | undefined {
+  if (format === 'upperLetter' || format === 'lowerLetter') {
+    if (sourceOrder) {
+      const length = Math.ceil(number / 26);
+      if (length < 1 || length > 500) return;
+      const base = format === 'upperLetter' ? 65 : 97;
+      return String.fromCharCode(base + ((number - 1) % 26)).repeat(length);
+    }
+    let text = '',
+      n = number;
+    while (n > 0) {
+      n--;
+      text = String.fromCharCode(65 + (n % 26)) + text;
+      n = Math.floor(n / 26);
+    }
+    return format === 'lowerLetter' ? text.toLowerCase() : text;
+  }
+  if (number > 3999) return;
+  let text = '',
+    n = number;
+  for (const [count, symbol] of [
+    [1000, 'M'],
+    [900, 'CM'],
+    [500, 'D'],
+    [400, 'CD'],
+    [100, 'C'],
+    [90, 'XC'],
+    [50, 'L'],
+    [40, 'XL'],
+    [10, 'X'],
+    [9, 'IX'],
+    [5, 'V'],
+    [4, 'IV'],
+    [1, 'I'],
+  ] as const) {
+    while (n >= count) {
+      text += symbol;
+      n -= count;
+    }
+  }
+  return format === 'lowerRoman' ? text.toLowerCase() : text;
+}
+
+// A source outline may use printed chapter/section headings without legal clauses.
+const sectionMarker = new RegExp('^第(' + numeral + ')节([^\\S\\r\\n]*)', 'u');
+export function readOriginalMarker(text: string): ImportMarker | undefined {
+  const section = sectionMarker.exec(text.trimStart());
+  if (!section) {
+    const marker = readMarker(text);
+    if (marker) return marker;
+    const padded = /^(\d+(?:[.．]\d+)*)([.．、](?!\d)|(?=\s|$))([^\S\r\n]*)/u.exec(
+      text.trimStart(),
+    );
+    if (!padded || !padded[1].split(/[.．]/u).some((part) => /^0\d/u.test(part))) return;
+    const path = padded[1].split(/[.．]/u).map(Number);
+    if (path.some((n) => n < 1 || !Number.isSafeInteger(n)) || path.length > 20) return;
+    return {
+      family: padded[2] ? 'heading' : 'decimal',
+      level: padded[2] ? 3 : path.length,
+      path,
+      marker: padded[1] + padded[2],
+      prefix: padded[0],
+    };
+  }
+  const n = parseNumber(section[1]);
+  if (!Number.isSafeInteger(n) || n < 1) return;
+  return {
+    family: 'official',
+    level: 2,
+    path: [n],
+    marker: section[0].trimEnd(),
+    prefix: section[0],
+  };
 }
 
 const personSuffix = new RegExp('^(?:' + personCounter + ')', 'u');
@@ -238,7 +327,11 @@ function consistentPrefixes(group: { prefix: string }[]) {
 }
 
 /** Both import and rendering compare siblings against this same ordered set of positions. */
-export function titlePositions(root: MindNode, textOf = (node: MindNode) => node.title) {
+export function titlePositions(
+  root: MindNode,
+  textOf = (node: MindNode) => node.title,
+  inferPrefixes = true,
+) {
   const positions = new Map<MindNode, TitlePosition>();
   let article = 0;
   function visit(node: MindNode, position: TitlePosition) {
@@ -258,14 +351,15 @@ export function titlePositions(root: MindNode, textOf = (node: MindNode) => node
       return {
         child,
         ...pos,
-        prefix: numbered
-          ? positionPrefix(
-              textOf(child),
-              pos,
-              child.wordNumber?.field === 'title' ? child.wordNumber.text : undefined,
-              child.wordTitlePrefix === '',
-            )
-          : '',
+        prefix:
+          numbered && inferPrefixes
+            ? positionPrefix(
+                textOf(child),
+                pos,
+                child.wordNumber?.field === 'title' ? child.wordNumber.text : undefined,
+                child.wordTitlePrefix === '',
+              )
+            : '',
       };
     });
     const numbered = siblings.filter((s) => s.child.kind !== 'preamble');
@@ -315,6 +409,13 @@ function configuredPrefix(title: string, depth: number, decimalPosition?: string
 
 export function editedTitle(value: string, heading?: NumberedTitle) {
   if (!heading?.sourcePrefix || !value.trim()) return value;
+  if (heading.original) {
+    // The editor shows the author's text in a separate field from its label.
+    // A quantity at the start of that text remains editable in its entirety.
+    const pastedHeading =
+      value === heading.heading || (heading.prefix && matchesImportPrefix(value, heading.prefix));
+    return heading.sourcePrefix + (pastedHeading ? value.slice(heading.prefix.length) : value);
+  }
   if (heading.importPrefix) {
     // Pasting the displayed heading back into its editor is also a title edit.
     const text = matchesImportPrefix(value, heading.prefix)
@@ -346,18 +447,158 @@ export function positionNumber(scheme: Numbering, path: number[], article: numbe
   return scheme === 'heading' ? headingPrefix(depth, ordinal) : path.join('.') + ' ';
 }
 
+// Keep punctuation, full-width characters and spacing from the source. Decimal
+// paths use their ancestors, while single ordinals normally restart per parent.
+const originalDigits = /[0-9]+|[零〇一二三四五六七八九十百千万亿两]+/gu;
+const originalShape = (prefix: string) =>
+  prefix.trimEnd().replace(originalDigits, (part) => (/^\d/u.test(part) ? '#' : '中'));
+
+function originalPrefix(
+  sample: string,
+  path: number[],
+  article: number,
+  continuous: boolean | undefined,
+  first = sample,
+  style?: WordOrdinalStyle,
+) {
+  if (style) {
+    const n = path.at(-1)!;
+    const ordinal =
+      style.format === 'decimalZero' ? String(n).padStart(2, '0') : wordAlphabet(n, style.format);
+    return ordinal ? style.before + ordinal + style.after : sample;
+  }
+  const marker = readOriginalMarker(sample);
+  if (!marker) return '';
+  const values =
+    marker.path.length > 1
+      ? path.slice(-marker.path.length)
+      : [continuous && marker.marker.endsWith('条') ? article : path.at(-1)!];
+  if (values.length !== marker.path.length) return sample;
+  let i = 0;
+  const widths = first.match(originalDigits) ?? [];
+  return sample.replace(originalDigits, (part) => {
+    const exemplar = widths[i] ?? part;
+    const n = values[i++];
+    if (/^\d/u.test(part)) {
+      const width = exemplar.startsWith('0') ? exemplar.length : 1;
+      return String(n).padStart(width, '0');
+    }
+    return parseNumber(part) === n ? part : chinese(n);
+  });
+}
+
+export function inspectOriginalNumbering(
+  root: MindNode,
+  prefixes: Record<string, string>,
+  sourceStyles: Map<string, WordOrdinalStyle>,
+): OriginalNumbering {
+  const levels: string[] = [];
+  const rows = [...titlePositions(root, undefined, false)].filter(
+    ([node, pos]) => pos.path.length && !node.kind,
+  );
+  const wordStyles: Record<number, WordOrdinalStyle> = {};
+  let continuousArticles = false;
+  for (const [node, { path, article }] of rows) {
+    const prefix = prefixes[node.id] ?? sectionMarker.exec(node.title)?.[0] ?? '';
+    const depth = path.length;
+    if (!levels[depth - 1]) {
+      levels[depth - 1] = prefix;
+      const style = sourceStyles.get(node.id);
+      if (style) wordStyles[depth] = style;
+    }
+    if (
+      depth === 2 &&
+      path[1] !== article &&
+      readMarker(prefix)?.marker.endsWith('条') &&
+      readMarker(prefix)?.path[0] === article
+    )
+      continuousArticles = true;
+  }
+  const result: OriginalNumbering = {
+    levels,
+    ...(continuousArticles && { continuousArticles }),
+    ...(Object.keys(wordStyles).length && { wordStyles }),
+  };
+  const previous: string[] = [];
+  for (const [node, { path, article }] of rows) {
+    const prefix = prefixes[node.id] ?? sectionMarker.exec(node.title)?.[0] ?? '';
+    const sample = levels[path.length - 1];
+    const style = wordStyles[path.length];
+    const local = sourceStyles.get(node.id);
+    if (
+      style?.format !== local?.format ||
+      style?.before !== local?.before ||
+      style?.after !== local?.after ||
+      (!style && originalShape(prefix) !== originalShape(sample))
+    ) {
+      result.irregular = `同级混用：${sample.trim() || '无编号'} / ${prefix.trim() || '无编号'}`;
+      break;
+    }
+    if (
+      prefix &&
+      originalPrefix(prefix, path, article, continuousArticles, sample, style) !== prefix
+    ) {
+      result.irregular = [
+        previous[path.length] ||
+          originalPrefix(sample, path, article, continuousArticles, sample, style).trim(),
+        prefix.trim(),
+      ].join(' → ');
+      break;
+    }
+    previous[path.length] = prefix.trim();
+    previous.length = path.length + 1;
+  }
+  return result;
+}
+
 export function numberedTitles(root: MindNode, numbering: TitleNumbering, arabic = false) {
   const scheme = typeof numbering === 'string' ? numbering : numbering.scheme;
   const matchPosition = typeof numbering === 'string' || numbering.matchPosition;
   const prefixes = typeof numbering === 'string' ? undefined : numbering.prefixes;
+  const original = typeof numbering === 'string' ? undefined : numbering.originalNumbering;
   const result = new Map<string, NumberedTitle>();
-  for (const [node, position] of titlePositions(root)) {
+  for (const [node, position] of titlePositions(root, undefined, !original)) {
     const { path, article } = position;
     const depth = path.length;
-    const indexed = prefixes && Object.hasOwn(prefixes, node.id) ? prefixes[node.id] : undefined;
+    const index =
+      original?.prefixes && Object.hasOwn(original.prefixes, node.id)
+        ? original.prefixes
+        : prefixes;
+    const indexed = index && Object.hasOwn(index, node.id) ? index[node.id] : undefined;
     let prefix = '',
       sourcePrefix = '';
-    if (depth && node.kind !== 'preamble' && scheme !== 'none') {
+    if (depth && node.kind !== 'preamble' && original) {
+      const sample = original.levels[depth - 1] ?? '';
+      if (indexed && node.title.startsWith(indexed)) sourcePrefix = indexed;
+      else if (sectionMarker.test(node.title)) sourcePrefix = sectionMarker.exec(node.title)![0];
+      else if (indexed || node.sourceText === undefined) {
+        const marker = readOriginalMarker(node.title);
+        if (
+          marker &&
+          !isMarkerQuantity(marker.marker, node.title.slice(marker.prefix.length).trimStart())
+        )
+          sourcePrefix = marker.prefix;
+      }
+      const writtenPrefix =
+        sourcePrefix ||
+        indexed ||
+        (node.sourceText && sectionMarker.exec(node.sourceText)?.[0]) ||
+        '';
+      const template =
+        writtenPrefix && originalShape(writtenPrefix) === originalShape(sample)
+          ? writtenPrefix
+          : sample;
+      prefix = original.irregular
+        ? writtenPrefix
+        : originalPrefix(
+            template,
+            path,
+            article,
+            original.continuousArticles,
+            sample,
+            original.wordStyles?.[depth],
+          );
+    } else if (depth && node.kind !== 'preamble' && scheme !== 'none') {
       const decimal = path.join('.');
       prefix = positionNumber(scheme, path, article, arabic);
       if (indexed !== undefined) {
@@ -417,7 +658,10 @@ export function numberedTitles(root: MindNode, numbering: TitleNumbering, arabic
       path,
       prefix,
       sourcePrefix,
-      ...(indexed && sourcePrefix && { importPrefix: indexed }),
+      ...(original && { original: true as const }),
+      ...(indexed &&
+        sourcePrefix &&
+        (!original || matchesImportPrefix(node.title, indexed)) && { importPrefix: indexed }),
       title,
       heading: prefix + title,
       label: prefix ? prefix.trim() + ' · ' + title : title,

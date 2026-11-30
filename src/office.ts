@@ -21,7 +21,12 @@ import mammoth from 'mammoth';
 import { loadSafeDocx } from './docx-safety.ts';
 import { materializeWordTables } from './word-tables.ts';
 import { DOMParser } from '@xmldom/xmldom';
-import { importParagraphs, type InputParagraph, type ImportResult } from './import.ts';
+import {
+  importParagraphs,
+  type InputParagraph,
+  type ImportResult,
+  type ImportMode,
+} from './import.ts';
 import type { MindNode, MindDocument } from './model.ts';
 import { revisionRows } from './revisions.ts';
 import { materializeWordLists } from './word-lists.ts';
@@ -344,7 +349,11 @@ function markCentered(element: MammothElement): MammothElement {
     ...(element.children ? { children: element.children.map(markCentered) } : {}),
   };
 }
-export async function importDocxDetailed(bytes: Buffer, title: string): Promise<ImportResult> {
+export async function importDocxDetailed(
+  bytes: Buffer,
+  title: string,
+  mode: ImportMode = 'smart',
+): Promise<ImportResult> {
   const zip = loadSafeDocx(bytes);
   const xml = await zip.file('word/document.xml')?.async('string');
   if (!xml || /<!DOCTYPE|<!ENTITY/i.test(xml)) throw new Error('DOCX 正文格式无效');
@@ -366,6 +375,7 @@ export async function importDocxDetailed(bytes: Buffer, title: string): Promise<
     zip,
     await zip.file('word/document.xml')!.async('string'),
     styles,
+    mode === 'original',
   );
   const headings = await materializeWordHeadings(zip, styles, lists);
   const normalized = await zip.generateAsync({ type: 'nodebuffer' });
@@ -428,7 +438,7 @@ export async function importDocxDetailed(bytes: Buffer, title: string): Promise<
     }
     return paragraph;
   });
-  const imported = importParagraphs(accepted, title, 'docx', revisions);
+  const imported = importParagraphs(accepted, title, 'docx', revisions, mode);
   if (lists.size) imported.report.nativeListItems = nativeListItems;
   if (listLosses.length)
     imported.report.losses = [...(imported.report.losses ?? []), ...listLosses];

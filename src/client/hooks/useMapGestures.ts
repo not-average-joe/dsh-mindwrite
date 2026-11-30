@@ -1,3 +1,4 @@
+import { isProjectedTarget } from '../structure-projection.ts';
 import { useLayoutEffect, useRef } from 'react';
 import { uniqueItems } from '../selection.ts';
 import { composing } from '../keyboard.ts';
@@ -50,7 +51,7 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
     const lifetime = new AbortController();
     const capture = { capture: true, signal: lifetime.signal };
     let active: Gesture | undefined;
-    let space: { element: Element; used: boolean } | undefined;
+    let space: { element: Element; used: boolean; fromBoard: boolean } | undefined;
     // Click/auxclick and contextmenu can arrive after capture is released. Their ownership
     // ends at the next independent pointerdown, including when a mouse reuses its pointerId.
     const consumed = new Set<number>();
@@ -77,7 +78,11 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
       if (active) finish(active, true);
       space = undefined;
     }
-    invalidate.current = cancel;
+    // A text edit can reflow the map between keydown and pointerdown.
+    // Invalidate an in-flight drag's geometry but keep the physical key held.
+    invalidate.current = () => {
+      if (active) finish(active, true);
+    };
 
     function paint(g: Gesture) {
       g.frame = undefined;
@@ -111,12 +116,12 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
       const editor = live.current.c;
       const el = e.target as Element;
       const node = el.closest<HTMLElement>('.mw-node[data-node-id]');
+      const panOnCard = space && node && e.pointerType === 'mouse' && e.button === 0;
       if (
-        el.closest(controls) ||
+        (el.closest(controls) && !panOnCard) ||
+        (isProjectedTarget(el, editor.structurePreview) && !panOnCard) ||
         editor.composingNodes.current.size ||
-        editor.editing ||
-        editor.inlineEdit ||
-        editor.newHeading
+        (!space && (editor.editing || editor.inlineEdit || editor.newHeading))
       )
         return;
       const direct = e.pointerType === 'touch' || e.pointerType === 'pen';
@@ -167,8 +172,10 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
       consume(e);
       // Panning past a title input must not commit its text by blurring it.
       const textFocus =
-        editor.editorElement.current?.contains(document.activeElement) &&
-        document.activeElement?.matches('input,textarea,[contenteditable=true]');
+        (space || editor.editorElement.current?.contains(document.activeElement)) &&
+        document.activeElement?.closest(
+          'input,textarea,[contenteditable]:not([contenteditable=false])',
+        );
       if (!node && e.button === 0 && !textFocus) board.focus({ preventScroll: true });
       active = g;
       try {
@@ -213,9 +220,10 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
               current.onboarding.offer(direct ? 'blankDrag' : 'blankDragMouse086', direct);
             if (g.mode === 'box' && current.layout) {
               const ids = boxSelection(current.layout.nodes, g.port, g.start, g.end);
-              const hits = current.newHeading
-                ? ids.filter((id) => id !== current.newHeading!.node.id)
-                : ids;
+              const hits = ids.filter(
+                (id) =>
+                  id !== current.newHeading?.node.id && !current.structurePreview?.marks.has(id),
+              );
               if (!hits.length) return;
               current.onboarding.offer('blankDragMouse086', false);
               if (e.ctrlKey || e.metaKey || e.shiftKey) {
@@ -340,32 +348,43 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
     // Cancel before wheel handling changes the transform, even at the zoom limit or in wheel-scroll mode.
     for (const name of ['wheel', 'gesturestart', 'gesturechange'])
       board.addEventListener(name, cancel, { ...capture, passive: true });
-    board.addEventListener(
+    document.addEventListener(
       'keydown',
       (e) => {
         const editor = live.current.c;
-        const el = e.target as Element;
+        const el = e.target;
+        if (!(el instanceof Element)) return;
+        const fromBoard =
+          board.contains(el) &&
+          !el.closest(controls) &&
+          !isProjectedTarget(el, editor.structurePreview);
         if (
           composing(e) ||
           editor.composingNodes.current.size ||
           e.metaKey ||
           e.ctrlKey ||
-          e.altKey ||
-          el.closest(controls)
+          e.altKey
         )
           return;
-        if (e.key === 'Escape' && (space || active)) {
+        if (e.key === 'Escape' && fromBoard && (space || active)) {
           cancel();
           consume(e);
-        } else if (e.key === ' ' && !e.shiftKey && document.getSelection()?.isCollapsed !== false) {
+        } else if (e.key === ' ' && !e.shiftKey) {
           if (e.repeat && !space) return;
-          consume(e);
-          if (!e.repeat) space = { element: el, used: false };
+          // A hovered canvas may receive the next drag even when a toolbar button has focus.
+          // Preserve a stationary Space activation on controls outside the map.
+          if (
+            fromBoard ||
+            (board.matches(':hover') &&
+              (el === document.body || el === board.closest('.mw-workspace')))
+          )
+            consume(e);
+          if (!e.repeat) space = { element: el, used: false, fromBoard };
         }
       },
       capture,
     );
-    board.addEventListener(
+    document.addEventListener(
       'keyup',
       (e) => {
         if (e.key !== ' ' || !space) return;
@@ -381,6 +400,7 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
           e.shiftKey
         )
           return;
+        if (!armed.fromBoard && !armed.used) return;
         consume(e);
         const id = armed.element.closest<HTMLElement>('[data-node-id]')?.dataset.nodeId;
         if (
@@ -388,6 +408,7 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
           !armed.used &&
           armed.element === e.target &&
           armed.element === document.activeElement &&
+          document.getSelection()?.isCollapsed !== false &&
           !editor.locked
         ) {
           if (editor.navigation.hideLabels) {
@@ -405,12 +426,20 @@ export function useMapGestures(c: EditorController, openMenu: OpenMenu) {
     board.addEventListener(
       'focusout',
       (e) => {
-        if (space?.element === e.target) space = undefined;
-        if (!board.contains(e.relatedTarget as Node | null)) cancel();
+        // The first blank drag focuses the board. Mouse release ends that drag,
+        // while the same physical Space can still pan on the next pointerdown.
+        if (active && !board.contains(e.relatedTarget as Node | null)) finish(active, true);
       },
       capture,
     );
-    window.addEventListener('blur', cancel, capture);
+    window.addEventListener(
+      'blur',
+      (event) => {
+        // Capture also sees the original title blur when the blank drag focuses the board.
+        if (event.target === window) cancel();
+      },
+      capture,
+    );
     window.addEventListener('resize', cancel, capture);
     return () => {
       cancel();
