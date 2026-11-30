@@ -68,6 +68,62 @@ function ResultNotice({ editor: c, revealSession }: Props) {
         </Notice>
       );
     }
+    case 'closed':
+      return (
+        <Notice
+          {...shared}
+          kind="undoable"
+          icon="check"
+          tone="success"
+          actions={
+            <ActionButton
+              editor={c}
+              label="reopenManuscript"
+              action={() => c.selectDocument(f.path)}
+            />
+          }
+        >
+          <strong>{c.t('manuscriptClosed')}</strong>
+          <small>{c.t('manuscriptClosedDetail').replace('{title}', f.title)}</small>
+        </Notice>
+      );
+    case 'removed':
+      return (
+        <Notice {...shared} kind="status" icon="check" tone="success">
+          <strong>{c.t('manuscriptRemoved')}</strong>
+          <small>{f.trashPath}</small>
+        </Notice>
+      );
+    case 'removed-elsewhere':
+      return (
+        <Notice {...shared} kind="status" icon="warning" tone="warn" duration={5000}>
+          <strong>{c.t('manuscriptRemovedElsewhere')}</strong>
+          <small>{c.t('manuscriptRemovedElsewhereDetail').replace('{title}', f.title)}</small>
+        </Notice>
+      );
+    case 'bulk-review':
+      return (
+        <Notice
+          {...shared}
+          kind={f.canUndo && c.canUndoReview ? 'undoable' : 'status'}
+          icon={f.tone === 'warn' ? 'warning' : 'check'}
+          tone={f.tone ?? 'success'}
+          actions={
+            f.canUndo &&
+            c.canUndoReview && (
+              <ActionButton
+                editor={c}
+                label="undoReview"
+                title={c.t('undoLater')}
+                disabled={!c.canUndoReview}
+                action={c.undoReview}
+              />
+            )
+          }
+        >
+          <span title={f.message}>{f.message}</span>
+        </Notice>
+      );
     case 'review': {
       const s = c.reviewSummary;
       if (!s || s.structure || c.aiReviewCount || c.locked) return null;
@@ -251,7 +307,10 @@ function ErrorNotice({ editor: c }: WithEditor) {
 
 export function EditorNotices({ editor, revealSession }: Props) {
   return (
-    <NoticeRegion hasDock={!!editor.snapshot} outline={editor.navigation.view === 'outline'}>
+    <NoticeRegion
+      hasDock={!!editor.snapshot && !editor.startOverlay}
+      outline={editor.navigation.view === 'outline' && !editor.startOverlay}
+    >
       <ResultNotice key={editor.feedback?.id} editor={editor} revealSession={revealSession} />
       <ErrorNotice editor={editor} />
     </NoticeRegion>

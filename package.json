@@ -1,6 +1,6 @@
 {
   "name": "dsh-mindwrite",
-  "version": "0.8.12",
+  "version": "0.8.13",
   "description": "导图写作是 DSH 的长文本写作插件，适合论文、研究报告、方案等结构化长文，支持在全文里审阅 AI 改写并导出 Word。",
   "type": "module",
   "icon": "./icon.svg",

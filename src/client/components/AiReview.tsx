@@ -393,23 +393,31 @@ export function AiReview({ editor: c }: WithEditor) {
         : undefined;
   const location = [nodeLocation, part].filter(Boolean).join(' · ');
   const index = items.indexOf(current!);
+  const extraMenu = useRef<HTMLDetailsElement>(null);
+  const skipReason = (item: ReviewItem): BulkTarget['skip'] =>
+    c.revising.includes(item.key)
+      ? 'revising'
+      : hand.drafts.get(item.key)?.value !== undefined
+        ? 'hand'
+        : item.reason
+          ? 'conflict'
+          : undefined;
+  const adoptableAll = items.filter((item) => !skipReason(item)).length;
+  const adoptableGroup = group.filter((item) => !skipReason(item)).length;
+  function closeExtra() {
+    extraMenu.current?.removeAttribute('open');
+  }
   async function bulk(members: ReviewItem[], adopt: boolean, name: string) {
     if (
       disabled ||
       (!adopt && !window.confirm(c.t('confirmDiscardCount').replace('{scope}', name)))
     )
       return;
-    const targets: BulkTarget[] = members.map(({ key, batch, entry, reason }) => ({
-      batchId: batch.id,
-      id: entry.id,
-      digest: entry.digest,
-      skip: c.revising.includes(key)
-        ? 'revising'
-        : hand.drafts.get(key)?.value !== undefined
-          ? 'hand'
-          : reason
-            ? 'conflict'
-            : undefined,
+    const targets: BulkTarget[] = members.map((item) => ({
+      batchId: item.batch.id,
+      id: item.entry.id,
+      digest: item.entry.digest,
+      skip: skipReason(item),
     }));
     return c.decideBulk(targets, adopt);
   }
@@ -518,6 +526,18 @@ export function AiReview({ editor: c }: WithEditor) {
                 {c.t(edit === undefined ? 'editAdopt' : 'useDraft')}
               </button>
             )}
+            {items.length > 1 && (
+              <button
+                type="button"
+                data-return-to-surface
+                className="mw-accept-all"
+                disabled={disabled || adoptableAll === 0}
+                title={adoptableAll === 0 ? c.t('allSkippedHint') : undefined}
+                onClick={() => void c.perform(() => bulk(items, true, c.t('allPendingScope')))}
+              >
+                {c.t('acceptAllCount').replace('{n}', String(items.length))}
+              </button>
+            )}
             <button
               data-return-to-surface
               className="mw-ghost"
@@ -529,71 +549,71 @@ export function AiReview({ editor: c }: WithEditor) {
             >
               {c.t(isGroup ? 'discardStructureGroup' : 'rejectNode')}
             </button>
-            {group.length > 1 && (
-              <div
-                className="mw-flow-chapter"
-                title={c.t('sectionBatch').replace('{n}', String(group.length))}
-              >
-                <small title={chapter && c.labels.get(chapter)}>
-                  {chapter && c.labels.get(chapter)} ({group.length})
-                </small>
-                <button
-                  data-return-to-surface
-                  disabled={disabled || !chapter}
-                  onClick={() => void c.perform(() => bulk(group, true, location))}
-                >
-                  {c.t('applyChapter')}
-                </button>
-                <button
-                  data-return-to-surface
-                  disabled={disabled || !chapter}
-                  onClick={() => void c.perform(() => bulk(group, false, location))}
-                >
-                  {c.t('discardChapter')}
-                </button>
-              </div>
-            )}
-            {(entry.field !== 'structure' || items.length > 1 || batch.progress) && (
-              <details className="mw-flow-extra">
+            {(entry.field !== 'structure' ||
+              group.length > 1 ||
+              items.length > 1 ||
+              batch.progress) && (
+              <details className="mw-flow-extra" ref={extraMenu}>
                 <summary aria-label={c.t('moreReview')}>
                   <Icon name="more" />
                 </summary>
                 <div>
                   {entry.field !== 'structure' && (
-                    <button disabled={disabled || !!reason} onClick={flow.requestQuote}>
+                    <button
+                      disabled={disabled || !!reason}
+                      onClick={() => {
+                        closeExtra();
+                        flow.requestQuote();
+                      }}
+                    >
                       {c.t('reviewQuote')}
                     </button>
                   )}
-                  <button
-                    data-return-to-surface
-                    disabled={disabled}
-                    onClick={() =>
-                      void c.perform(() =>
-                        bulk(
-                          items.filter((i) => i.batch.id === batch.id),
-                          true,
-                          c.t('reviewBatch'),
-                        ),
-                      )
-                    }
-                  >
-                    {c.t('acceptAll')}
-                  </button>
-                  <button
-                    data-return-to-surface
-                    disabled={disabled}
-                    onClick={() =>
-                      void c.perform(() =>
-                        bulk(
-                          items.filter((i) => i.batch.id === batch.id),
-                          false,
-                          c.t('reviewBatch'),
-                        ),
-                      )
-                    }
-                  >
-                    {c.t('batchDiscard')}
-                  </button>
+                  {group.length > 1 && (
+                    <>
+                      <small
+                        className="mw-flow-extra-caption"
+                        title={chapter && c.labels.get(chapter)}
+                      >
+                        {chapter && c.labels.get(chapter)} ({group.length})
+                      </small>
+                      <button
+                        data-return-to-surface
+                        disabled={disabled || !chapter || adoptableGroup === 0}
+                        title={adoptableGroup === 0 ? c.t('allSkippedHint') : undefined}
+                        onClick={() => {
+                          closeExtra();
+                          void c.perform(() => bulk(group, true, location));
+                        }}
+                      >
+                        {c.t('applyChapter')}
+                      </button>
+                      <button
+                        data-return-to-surface
+                        disabled={disabled || !chapter || adoptableGroup === 0}
+                        title={adoptableGroup === 0 ? c.t('allSkippedHint') : undefined}
+                        onClick={() => {
+                          closeExtra();
+                          void c.perform(() => bulk(group, false, location));
+                        }}
+                      >
+                        {c.t('discardChapter')}
+                      </button>
+                    </>
+                  )}
+                  {items.length > 1 && (
+                    <button
+                      data-return-to-surface
+                      disabled={disabled || adoptableAll === 0}
+                      title={adoptableAll === 0 ? c.t('allSkippedHint') : undefined}
+                      onClick={() => {
+                        closeExtra();
+                        void c.perform(() => bulk(items, false, c.t('allPendingScope')));
+                      }}
+                    >
+                      {c.t('discardAll')}
+                    </button>
+                  )}
                   {batch.progress && (
                     <small>{reviewProgressText(c.t('reviewProgress'), batch.progress)}</small>
                   )}

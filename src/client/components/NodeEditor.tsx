@@ -267,9 +267,6 @@ export function BodyNoteFields({ editor: c, node }: Props) {
           </button>
         ))}
       </div>
-      {field === 'body' && c.originalTableText(node) && (
-        <small className="mw-original-table-hint">{c.t('originalTableEditHint')}</small>
-      )}
       {input(field)}
       <details key={node.id} className="mw-writing-note">
         <summary>

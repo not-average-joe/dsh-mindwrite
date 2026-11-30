@@ -113,7 +113,7 @@ export function createFiles(ctx: Context) {
   function withSession<T>(session: Session, work: () => Promise<T>): Promise<T> {
     return execution.run(session, work);
   }
-  const current = new Map<string, string>();
+  const current = new Map<string, string | null>();
   // SessionHeader.cwd is immutable in rc.3. This cache contains no sandbox
   // policy; every mutation still resolves the live session's policy above.
   const workspaces = new Map<string, string>();
@@ -121,8 +121,9 @@ export function createFiles(ctx: Context) {
     workspaces.delete(sessionId);
     current.delete(sessionId);
   }
-  const titles = new Map<string, { version: string; title: string }>();
-  type FileList = { path: string; title: string }[];
+  const titles = new Map<string, { version: string; title: string; sourceFile?: string }>();
+  const removedTitles = new Map<string, string>();
+  type FileList = { path: string; title: string; pending?: number; sourceFile?: string }[];
   const inventories = new Map<
     string,
     { value?: FileList; expires: number; pending?: Promise<FileList> }
@@ -224,7 +225,7 @@ export function createFiles(ctx: Context) {
   async function backupPath(sessionId: string, name: string) {
     if (!/^0\.7\.3-[a-f0-9]{64}-(?:[a-f0-9]{64}|suggestions|pair-[a-f0-9]{64})\.json$/.test(name))
       throw new MindError('PATH', '备份名称无效');
-    return internalPath(sessionId, name, true);
+    return internalPath(sessionId, name, 'backups');
   }
   // rc.3 fsyncs the file before publishing its name. Sync that name and
   // the possibly new backups/.mindwrite directories, from child to parent.
@@ -344,10 +345,11 @@ export function createFiles(ctx: Context) {
   async function resolve(sessionId: string, path: string) {
     return ctx.fs.processPath(await resolveTarget(sessionId, path));
   }
-  async function internalPath(sessionId: string, name: string, backup = false) {
+  async function internalPath(sessionId: string, name: string, subdir?: 'backups' | 'trash') {
     const root = await ctx.fs.resolve(await workspace(sessionId));
     let parent = root;
-    for (const part of backup ? ['.mindwrite', 'backups', name] : ['.mindwrite', name]) {
+    const parts = subdir ? ['.mindwrite', subdir, name] : ['.mindwrite', name];
+    for (const part of parts) {
       const target = await ctx.fs.resolve(part, { cwd: ctx.fs.processPath(parent) });
       const expected = new URL(
         encodeURIComponent(part),
@@ -363,17 +365,46 @@ export function createFiles(ctx: Context) {
     const name = `session-${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`;
     return legacy ? resolve(sessionId, '.mindwrite-' + name) : internalPath(sessionId, name);
   }
+  async function removeLegacySessionIndex(sessionId: string) {
+    const root = await ctx.fs.resolve(await workspace(sessionId));
+    const name = `.mindwrite-session-${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`;
+    const legacy = await ctx.fs.resolve(name, { cwd: ctx.fs.processPath(root) });
+    const expectedUrl = new URL(name, ctx.fs.fileUrl(root).replace(/\/?$/, '/')).href;
+    if (ctx.fs.fileUrl(legacy) !== expectedUrl) return;
+    const info = await ctx.fs.stat(legacy);
+    if (info?.type !== 'file') return;
+    const old = await ctx.fs.readText(legacy);
+    let record;
+    try {
+      record = JSON.parse(old);
+    } catch {
+      /* Preserve unrecognized legacy files. */
+    }
+    if (
+      record &&
+      (typeof record.current === 'string' || record.current === null) &&
+      Object.keys(record).length === 1
+    ) {
+      await ctx.fs.deleteFile(
+        legacy,
+        { version: info.version },
+        undefined,
+        await policy(sessionId),
+      );
+    }
+  }
   async function currentPath(sessionId: string): Promise<string | undefined> {
-    if (current.has(sessionId)) return current.get(sessionId);
+    if (current.has(sessionId)) return current.get(sessionId) ?? undefined;
     const text =
       (await disk.read(await sessionIndex(sessionId))) ??
       (await disk.read(await sessionIndex(sessionId, true)));
     if (text) {
       const value = z
-        .object({ current: z.string() })
+        .object({ current: z.string().nullable() })
         .parse(JSON.parse(text.replace(/^\uFEFF/, '')));
-      current.set(sessionId, value.current);
-      return value.current;
+      const resolved = value.current || null;
+      current.set(sessionId, resolved);
+      return resolved ?? undefined;
     }
   }
   async function setCurrent(sessionId: string, path: string) {
@@ -388,30 +419,139 @@ export function createFiles(ctx: Context) {
     );
     // An explicit file selection has now saved the replacement index. Only
     // remove the exact legacy version we observe, with this session's policy.
-    const root = await ctx.fs.resolve(await workspace(sessionId));
-    const name = `.mindwrite-session-${sessionId.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`;
-    const legacy = await ctx.fs.resolve(name, { cwd: ctx.fs.processPath(root) });
-    const expectedUrl = new URL(name, ctx.fs.fileUrl(root).replace(/\/?$/, '/')).href;
-    if (ctx.fs.fileUrl(legacy) === expectedUrl) {
-      const info = await ctx.fs.stat(legacy);
-      if (info?.type === 'file') {
-        const old = await ctx.fs.readText(legacy);
-        let record;
-        try {
-          record = JSON.parse(old);
-        } catch {
-          /* Preserve unrecognized legacy files. */
-        }
-        if (record && typeof record.current === 'string' && Object.keys(record).length === 1)
-          await ctx.fs.deleteFile(
-            legacy,
-            { version: info.version },
-            undefined,
-            await policy(sessionId),
-          );
-      }
-    }
+    await removeLegacySessionIndex(sessionId);
     current.set(sessionId, path);
+  }
+  async function clearCurrent(sessionId: string, bestEffort = false) {
+    try {
+      const index = await sessionIndex(sessionId);
+      await store.serial(index, async () =>
+        disk.write(
+          index,
+          JSON.stringify({ current: null }, null, 2) + '\n',
+          await disk.read(index),
+          sessionId,
+        ),
+      );
+      await removeLegacySessionIndex(sessionId);
+    } catch (error) {
+      if (!bestEffort || (error as MindError).code !== 'READ_ONLY') throw error;
+    }
+    current.set(sessionId, null);
+  }
+  function fallbackTitleFromPath(path: string) {
+    const base = path.split(/[\\/]/u).at(-1) ?? path;
+    return base.replace(/(?:\.(?:导图|mindmap|mindwrite|json))+$/iu, '') || base;
+  }
+  function removedTitleOf(key: string, path: string) {
+    return (
+      removedTitles.get(key) ??
+      titles.get(key)?.title ??
+      store.evict(key) ??
+      fallbackTitleFromPath(path)
+    );
+  }
+  function formatTrashTimestamp(now = new Date()) {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return (
+      `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-` +
+      `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+    );
+  }
+  function isKeyLockedAcrossSessions(key: string, sessionId: string) {
+    if (store.scopes.has(sessionId)) return true;
+    for (const scope of store.scopes.values()) {
+      if (scope.key === key) return true;
+    }
+    return false;
+  }
+  async function removeFile(
+    sessionId: string,
+    targetPath: string | undefined,
+    expected: { revision: number; token: string },
+    signal?: AbortSignal,
+  ) {
+    await policy(sessionId);
+    const { key, path } = await keyOf(sessionId, targetPath);
+    if (isKeyLockedAcrossSessions(key, sessionId))
+      throw new MindError('LOCKED', '该文稿正在进行 AI 改写，完成后方可移除。');
+    const moved = await store.serial(key, async () => {
+      const sandboxPolicy = await policy(sessionId);
+      if (isKeyLockedAcrossSessions(key, sessionId))
+        throw new MindError('LOCKED', '该文稿正在进行 AI 改写，完成后方可移除。');
+      const canonical = await resolve(sessionId, key);
+      if (canonical !== key) throw new MindError('PATH', '文件位置已经改变');
+      const target = await ctx.fs.resolve(canonical);
+      const info = await ctx.fs.stat(target);
+      if (!info) throw new MindError('NOT_FOUND', '导图文件不存在');
+      const raw = await readRaw(target);
+      if (raw === undefined) throw new MindError('NOT_FOUND', '导图文件不存在');
+      const s = await store.read(key);
+      if (s.token !== expected.token || s.revision !== expected.revision || token(raw) !== s.token)
+        throw new MindError('CONFLICT', '文稿已更新，请刷新后重试');
+      const baseName = path.split(/[\\/]/u).at(-1) ?? path;
+      const ext = /\.mindwrite\.json$/iu.test(baseName) ? '.mindwrite.json' : '.导图.json';
+      const stem = baseName.slice(0, Math.max(0, baseName.length - ext.length)) || '未命名';
+      const stamp = formatTrashTimestamp();
+      let trashName = '';
+      let trashFile = '';
+      let trashTarget!: FsTarget;
+      let writtenVersion: Awaited<ReturnType<typeof ctx.fs.writeText>>['version'] | undefined;
+      for (let attempt = 1; attempt <= 1000; attempt++) {
+        const suffix = '.' + stamp + (attempt > 1 ? '-' + attempt : '') + ext;
+        trashName = cleanFilename(stem, MAX_FILENAME_BYTES - Buffer.byteLength(suffix)) + suffix;
+        trashFile = await internalPath(sessionId, trashName, 'trash');
+        trashTarget = await ctx.fs.resolve(trashFile);
+        try {
+          const written = await ctx.fs.writeText(
+            trashTarget,
+            raw,
+            { kind: 'createIfAbsent' },
+            signal,
+            sandboxPolicy,
+          );
+          writtenVersion = written.version;
+          break;
+        } catch (error) {
+          if (
+            ['EEXIST', 'FS_ALREADY_EXISTS', 'FS_NOT_OBSERVED'].includes(
+              (error as { code?: string }).code ?? '',
+            )
+          )
+            continue;
+          throw error;
+        }
+      }
+      if (!writtenVersion) throw new MindError('EXISTS', '回收区同名文件过多，请稍后重试');
+      const verified = await readRaw(trashTarget);
+      if (verified !== raw) {
+        await ctx.fs
+          .deleteFile(trashTarget, { version: writtenVersion }, undefined, sandboxPolicy)
+          .catch(() => {});
+        throw new MindError('WRITE_UNVERIFIED', '回收区写入校验失败，原导图文稿未移除');
+      }
+      await syncBackupDirectories(trashFile, sessionId);
+      try {
+        await ctx.fs.deleteFile(target, { version: info.version }, signal, sandboxPolicy);
+      } catch (error) {
+        await ctx.fs
+          .deleteFile(trashTarget, { version: writtenVersion }, undefined, sandboxPolicy)
+          .catch(() => {});
+        if ((error as { code?: string })?.code === 'FS_STALE_VERSION')
+          throw new MindError('CONFLICT', '文件已被其他程序修改');
+        throw error;
+      }
+      const docTitle = s.document.root.title;
+      removedTitles.delete(key);
+      removedTitles.set(key, docTitle);
+      if (removedTitles.size > 100) removedTitles.delete(removedTitles.keys().next().value!);
+      titles.delete(key);
+      store.evict(key);
+      return { path, title: docTitle, trashPath: '.mindwrite/trash/' + trashName };
+    });
+    if ((await currentPath(sessionId)) === path) await clearCurrent(sessionId);
+    await invalidateFiles(sessionId);
+    return moved;
   }
   async function keyOf(sessionId: string, path?: string) {
     path ??= await currentPath(sessionId);
@@ -430,7 +570,7 @@ export function createFiles(ctx: Context) {
     }
     const entry = inventory;
     if (!entry.pending && Date.now() >= entry.expires) {
-      entry.pending = readFiles(cwd)
+      entry.pending = readFiles(cwd, sessionId)
         .then((value) => {
           entry.value = value;
           entry.expires = Date.now() + 2000;
@@ -447,7 +587,7 @@ export function createFiles(ctx: Context) {
     }
     return entry.value ?? entry.pending!;
   }
-  async function readFiles(cwd: string): Promise<FileList> {
+  async function readFiles(cwd: string, sessionId: string): Promise<FileList> {
     const root = await ctx.fs.resolve(cwd);
     const entries = (await ctx.fs.listDir(root)).filter(
       (f) => f.type === 'file' && isDocumentPath(f.name) && ctx.fs.contains(root, f.target),
@@ -457,16 +597,31 @@ export function createFiles(ctx: Context) {
         // rc.3 listDir already supplies canonical targets and observed versions.
         const key = ctx.fs.processPath(entry.target);
         const version = JSON.stringify(entry.version ?? (await ctx.fs.stat(entry.target))?.version);
-        let title = titles.get(key)?.version === version ? titles.get(key)?.title : undefined;
-        if (!title) {
-          try {
-            title = (await store.read(key)).document.root.title;
-          } catch {
-            title = entry.name.replace(/(?:\.(?:导图|mindmap|mindwrite|json))+$/i, '');
-          }
-          titles.set(key, { version, title });
+        const cached = titles.get(key)?.version === version ? titles.get(key) : undefined;
+        let title = cached?.title;
+        let sourceFile = cached?.sourceFile;
+        let snapshot: Snapshot | undefined;
+        try {
+          snapshot = await store.read(key);
+          title = snapshot.document.root.title;
+          sourceFile = snapshot.document.sourceFile?.path;
+        } catch {
+          title ??= entry.name.replace(/(?:\.(?:导图|mindmap|mindwrite|json))+$/i, '');
         }
-        return { path: entry.name, title };
+        titles.set(key, { version, title, ...(sourceFile && { sourceFile }) });
+        let pending = 0;
+        if (snapshot) {
+          const queue = await store
+            .suggestionState(key, sessionId, snapshot)
+            .catch(() => undefined);
+          pending = queue?.suggestions?.reduce((sum, b) => sum + b.entries.length, 0) ?? 0;
+        }
+        return {
+          path: entry.name,
+          title,
+          ...(pending > 0 && { pending }),
+          ...(sourceFile && { sourceFile }),
+        };
       }),
     );
   }
@@ -684,6 +839,9 @@ export function createFiles(ctx: Context) {
     currentPath,
     workspacePath,
     setCurrent,
+    clearCurrent,
+    removeFile,
+    removedTitleOf,
     keyOf,
     files,
     invalidateFiles,

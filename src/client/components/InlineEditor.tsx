@@ -52,9 +52,6 @@ export function InlineEditor({ editor: c }: WithEditor) {
         value={title}
         onChange={(e) => update({ draftTitle: e.target.value })}
       />
-      {c.originalTableText(base.id) && (
-        <small className="mw-original-table-hint">{c.t('originalTableEditHint')}</small>
-      )}
       <textarea
         aria-label={c.t('body')}
         rows={4}
@@ -106,11 +103,7 @@ export function PaperTextEditor({ editor: c, heading }: WithEditor & { heading?:
       }
       onCancel={() => c.setInlineEdit(undefined)}
       onSubmit={() => void c.perform(() => c.saveInline(title, body))}
-    >
-      {part && c.originalTableText(base.id) && (
-        <small className="mw-original-table-hint">{c.t('originalTableEditHint')}</small>
-      )}
-    </InPlaceEditor>
+    />
   );
 }
 

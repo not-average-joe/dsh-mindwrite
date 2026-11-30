@@ -46,6 +46,9 @@ const paths = {
   briefcase: 'M3 8h18v12H3zM8 8V5h8v3M3 12l9 3 9-3',
   shorten: 'M3 6h18M6 12h12M9 18h6',
   check: 'M5 12l4 4L19 6',
+  logout: 'M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9',
+  shield: 'M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3zM9 12l2 2 4-4',
+  info: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM12 11v5',
 } as const;
 export type IconName = keyof typeof paths;
 const dots: Partial<Record<IconName, [number, number][]>> = {
@@ -62,6 +65,7 @@ const dots: Partial<Record<IconName, [number, number][]>> = {
   warning: [[12, 17]],
   question: [[12, 16]],
   help: [[12, 17]],
+  info: [[12, 8]],
 };
 export function Icon({ name }: { name: IconName }) {
   return (

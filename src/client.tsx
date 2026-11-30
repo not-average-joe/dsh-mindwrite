@@ -12,6 +12,7 @@ import type {} from '@deepseek-ai/dsh-client-locale/client';
 import { zh, en } from './locales.ts';
 import { bindComposerBlock, bindSessionChat } from './client/session-chat-host.ts';
 import { createWritingBridge, ConversationActions } from './client/components/WritingActions.tsx';
+import { createSessionStatePoller } from './client/session-manuscripts.ts';
 import { Editor } from './client/Editor.tsx';
 import { documentKey, type Request, type State } from './client/types.ts';
 import type { ProjectedCards } from './client/quote-draft.ts';
@@ -263,45 +264,24 @@ export function apply(ctx: Context & { connection: ConnectionHandle }) {
   ctx.effect(() => {
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
-    const versions = new Map<
-      string,
-      { known: string; knownPath: string; knownSuggestions?: string }
-    >();
+    const poller = createSessionStatePoller({
+      sessions: writingBridge,
+      seen,
+      request,
+      getMountedSession: () => mounted.getSnapshot(),
+      onSwitchedDocument: (_sessionId, snap) => {
+        // A restored session keeps its saved sidebar layout. Later file switches
+        // (including host tool creation) still reveal the same editor as before.
+        ctx.sidebarRight.openTab('mindwrite', {
+          params: { path: snap.path, documentId: snap.id },
+        });
+      },
+    });
     async function watch() {
-      const sessionId = mounted.getSnapshot();
-      if (sessionId) {
-        try {
-          const atStart = seen.get(sessionId);
-          const previous = versions.get(sessionId);
-          const state = await request<State>('state', { sessionId, ...previous });
-          if (!alive) return;
-          if (mounted.getSnapshot() === sessionId && seen.get(sessionId) === atStart) {
-            writingBridge.updateSession(sessionId, state);
-            const snap = state.snapshot;
-            if (snap === null) {
-              versions.delete(sessionId);
-              seen.set(sessionId, '');
-            } else if (snap) {
-              versions.set(sessionId, {
-                known: snap.token,
-                knownPath: snap.path,
-                knownSuggestions: state.suggestionToken,
-              });
-              const key = documentKey(snap);
-              // A restored session keeps its saved sidebar layout. Later file switches
-              // (including host tool creation) still reveal the same editor as before.
-              if (seen.has(sessionId) && seen.get(sessionId) !== key)
-                ctx.sidebarRight.openTab('mindwrite', {
-                  params: { path: snap.path, documentId: snap.id },
-                });
-              seen.set(sessionId, key);
-            } else if (previous && state.suggestionToken) {
-              previous.knownSuggestions = state.suggestionToken;
-            }
-          }
-        } catch {
-          /* An unbound or disposed conversation may have no workspace. */
-        }
+      try {
+        await poller.pollOnce(() => alive);
+      } catch {
+        /* An unbound or disposed conversation may have no workspace. */
       }
       if (alive) timer = setTimeout(watch, 1200);
     }

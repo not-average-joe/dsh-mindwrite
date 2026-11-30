@@ -121,7 +121,7 @@ export function ImportManuscript({
 }
 
 export function ImportFilePicker({ editor: c }: WithEditor) {
-  const [file, setFile] = useState<File>();
+  const file = c.pendingImportFile;
   return (
     <>
       <input
@@ -130,7 +130,7 @@ export function ImportFilePicker({ editor: c }: WithEditor) {
         accept=".md,.docx"
         hidden
         onChange={(e) => {
-          setFile(e.target.files?.[0]);
+          c.setPendingImportFile(e.target.files?.[0]);
           e.currentTarget.value = '';
         }}
       />
@@ -138,7 +138,7 @@ export function ImportFilePicker({ editor: c }: WithEditor) {
         <ImportManuscript
           path={file.webkitRelativePath || file.name}
           language={c.language}
-          onClose={() => setFile(undefined)}
+          onClose={() => c.setPendingImportFile(undefined)}
           onImport={(mode) => c.importFile(file, mode)}
         />
       )}

@@ -40,9 +40,11 @@ export function documentKey(s: Pick<Snapshot, 'id' | 'path'> | null | undefined)
   return s ? JSON.stringify([s.path, s.id]) : '';
 }
 export interface State {
-  files: { path: string; title: string }[];
+  files: { path: string; title: string; pending?: number; sourceFile?: string }[];
   snapshot?: Snapshot | null;
   locked: boolean;
+  removedPath?: string;
+  removedTitle?: string;
   suggestions?: ReviewedBatch[];
   reviewDrafts?: ReviewDraft[];
   draftToken?: string;

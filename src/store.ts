@@ -434,6 +434,12 @@ export class DocumentStore {
     if (this.cache.size > 20) this.cache.delete(this.cache.keys().next().value!);
     return snapshot;
   }
+  evict(key: string): string | undefined {
+    const title = this.cache.get(key)?.snapshot.document.root.title;
+    this.cache.delete(key);
+    this.previews.delete(key);
+    return title;
+  }
   async create(
     key: string,
     title: string,

@@ -320,7 +320,7 @@ export function FullTextView({
         .filter(Boolean)
         .join(' · '),
       'aria-pressed': place ? undefined : active,
-      title: place ? hint : table ? c.t('originalTableEditHint') : undefined,
+      title: place ? hint : undefined,
       'data-quote-hint': hint,
       'data-quoted': active,
       'data-scope-mark': state || reviewing || c.locked ? undefined : mark,

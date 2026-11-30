@@ -155,6 +155,7 @@ export function ConversationActions({
   const row = useSessionValue(bridge, sessionId, bridge.row);
   const doc = useSessionValue(bridge, sessionId, bridge.document);
   const discovery = useSessionValue(bridge, sessionId, bridge.discovery);
+  const locked = useSessionValue(bridge, sessionId, bridge.locked);
   const visible = useSessionValue(bridge, sessionId, bridge.visible);
   const hidden = useSessionValue(bridge, sessionId, bridge.dismissed);
   const popup = useSessionValue(bridge, sessionId, bridge.commandOpen);
@@ -225,6 +226,7 @@ export function ConversationActions({
           <button
             type="button"
             className="mw-manuscript-switch"
+            disabled={locked}
             onClick={() => {
               open();
               bridge.requestFiles(sessionId);

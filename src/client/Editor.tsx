@@ -1,9 +1,16 @@
 import { OriginalNumberingNotice } from './components/DocumentProfile.tsx';
 import { ImportFilePicker } from './components/ImportManuscript.tsx';
+import { RemoveManuscriptDialog } from './components/RemoveManuscriptDialog.tsx';
+import { MindwriteIcon } from './components/MindwriteIcon.tsx';
+import {
+  canPreviewManuscriptDrag,
+  extractDroppedManuscripts,
+  resetHostDropMask,
+} from './start-drop.ts';
 import { isProjectedTarget } from './structure-projection.ts';
 import { breakpoints } from '../style-tokens.ts';
 import { Icon } from './components/Icon.tsx';
-import React, { useEffect, useId, useLayoutEffect, useMemo, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useBlockQuotes } from './hooks/useBlockQuotes.ts';
 import { composing } from './keyboard.ts';
 import { itemKey } from './selection.ts';
@@ -73,10 +80,15 @@ export function Editor(props: EditorProps) {
     if (app?.ownerDocument) return finalHitTargets(app);
   }, [c.editorElement]);
   function focusDock() {
+    const wasOverlay = c.startOverlay;
+    if (wasOverlay) c.exitStartOverlay();
     if (!c.locked && c.aiReviewCount) c.enterReview();
-    c.editorElement.current
-      ?.querySelector<HTMLElement>('.mw-writing-dock')
-      ?.focus({ preventScroll: true });
+    const focus = () =>
+      c.editorElement.current
+        ?.querySelector<HTMLElement>('.mw-writing-dock')
+        ?.focus({ preventScroll: true });
+    if (wasOverlay) requestAnimationFrame(focus);
+    else focus();
   }
   function openWriting() {
     c.setReviewSummary(undefined);
@@ -144,27 +156,186 @@ export function Editor(props: EditorProps) {
   }, [sameParagraph]);
   const hasWorkspace = !!(
     c.snapshot &&
+    !c.startOverlay &&
     (c.navigation.hasContent ||
       c.creatingParentId ||
       c.structurePreview ||
       (c.view === 'preview' && c.aiReviewCount > 0))
   );
+  const isStartPage = (!c.snapshot && c.loaded) || (!!c.snapshot && c.startOverlay);
+  const canAcceptStartDrop =
+    isStartPage && !c.locked && !c.removeDialogOpen && !c.pendingImportFile;
+  const [dragOver, setDragOver] = useState(false);
+  const dragDepth = useRef(0);
+  const resettingHost = useRef(false);
+  function clearHostMask() {
+    resettingHost.current = true;
+    try {
+      resetHostDropMask();
+    } finally {
+      resettingHost.current = false;
+    }
+  }
+  useEffect(() => {
+    if (!canAcceptStartDrop) {
+      dragDepth.current = 0;
+      setDragOver(false);
+    }
+  }, [canAcceptStartDrop]);
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const clear = () => {
+      if (resettingHost.current) return;
+      dragDepth.current = 0;
+      setDragOver(false);
+    };
+    window.addEventListener('dragend', clear);
+    window.addEventListener('drop', clear);
+    return () => {
+      window.removeEventListener('dragend', clear);
+      window.removeEventListener('drop', clear);
+    };
+  }, []);
+  function openTopFileMenu() {
+    c.editorElement.current
+      ?.querySelector<HTMLButtonElement>('.mw-file-trigger[aria-expanded="false"]')
+      ?.click();
+  }
+  const createForm = c.creating && (
+    <form
+      className="mw-drawer mw-create"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void c.perform(c.createDocument);
+      }}
+    >
+      <div className="mw-drawer-heading">
+        <strong>
+          {c.t(
+            c.startAction === 'structure'
+              ? 'startStructure'
+              : c.startAction === 'paste'
+                ? 'pasteTree'
+                : c.startAction === 'manual'
+                  ? 'manualChapter'
+                  : 'new',
+          )}
+        </strong>
+        <button
+          type="button"
+          disabled={c.busy}
+          aria-label={c.t('close')}
+          onClick={() => c.setCreating(false)}
+        >
+          <Icon name="close" />
+        </button>
+      </div>
+      <div className="mw-drawer-content">
+        {c.startOverlay && c.snapshot && (
+          <div className="mw-create-safe" role="note" data-testid="create-isolated-hint">
+            <Icon name="info" />
+            <span>{c.t('createIsolatedHint').replace('{title}', c.snapshot.root.title)}</span>
+          </div>
+        )}
+        {c.startAction === 'paste' && <p id={pasteNameHintId}>{c.t('pasteNameHint')}</p>}
+        <label>
+          {c.t('newTitle')}
+          <input
+            autoFocus
+            required
+            aria-describedby={c.startAction === 'paste' ? pasteNameHintId : undefined}
+            value={c.newTitle}
+            onChange={(e) => c.setNewTitle(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && !composing(e.nativeEvent) && !c.busy) {
+                e.stopPropagation();
+                c.setCreating(false);
+              }
+            }}
+          />
+        </label>
+      </div>
+      <div className="mw-drawer-footer">
+        {isStartPage && (
+          <button type="button" disabled={c.busy} onClick={() => c.setCreating(false)}>
+            {c.t('backToStartChoices')}
+          </button>
+        )}
+        <button className="mw-primary" type="submit" disabled={c.busy}>
+          {c.t(c.startAction === 'paste' ? 'nextStep' : 'create')}
+        </button>
+      </div>
+    </form>
+  );
+  const recentFiles = !c.startOverlay && !c.snapshot ? c.files.slice(0, 3) : [];
   return (
     <section
       ref={c.editorElement}
       className="mw-app mw-compact"
       data-mw-style={c.uiStyle}
-      data-mw-view={hasWorkspace ? c.view : c.snapshot ? 'empty' : undefined}
+      data-mw-view={hasWorkspace ? c.view : c.snapshot && !c.startOverlay ? 'empty' : undefined}
       lang={c.language}
       style={{ '--mw-editor-height': c.navigation.editorHeight + 'px' } as React.CSSProperties}
       data-wide={c.navigation.editorWidth >= breakpoints.wide}
       data-covered={!!cover || undefined}
       data-testid="mindwrite"
       tabIndex={0}
+      onDragEnter={(e) => {
+        if (!canAcceptStartDrop || !canPreviewManuscriptDrag(e.dataTransfer)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        dragDepth.current += 1;
+        setDragOver(true);
+        clearHostMask();
+      }}
+      onDragOver={(e) => {
+        if (!canAcceptStartDrop || !canPreviewManuscriptDrag(e.dataTransfer)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        e.dataTransfer.dropEffect = 'copy';
+        if (!dragOver) {
+          setDragOver(true);
+          clearHostMask();
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!canAcceptStartDrop || !canPreviewManuscriptDrag(e.dataTransfer)) return;
+        e.stopPropagation();
+        dragDepth.current = Math.max(0, dragDepth.current - 1);
+        const rect = e.currentTarget.getBoundingClientRect();
+        const outside =
+          (e.clientX !== 0 || e.clientY !== 0) &&
+          (e.clientX <= rect.left ||
+            e.clientX >= rect.right ||
+            e.clientY <= rect.top ||
+            e.clientY >= rect.bottom);
+        if (dragDepth.current === 0 || outside) {
+          dragDepth.current = 0;
+          setDragOver(false);
+        }
+        const leftViewport =
+          e.clientX <= 0 ||
+          e.clientY <= 0 ||
+          e.clientX >= window.innerWidth ||
+          e.clientY >= window.innerHeight;
+        if (leftViewport) clearHostMask();
+      }}
+      onDrop={(e) => {
+        if (!canAcceptStartDrop) return;
+        dragDepth.current = 0;
+        setDragOver(false);
+        const { accepted, totalNonDirectory } = extractDroppedManuscripts(e.dataTransfer);
+        if (!accepted.length) return;
+        e.preventDefault();
+        e.stopPropagation();
+        clearHostMask();
+        c.offerDroppedManuscript(accepted, totalNonDirectory);
+      }}
       onPointerDownCapture={(e) => {
         c.rememberPointer(e);
         if (
           e.button === 2 &&
+          !c.startOverlay &&
           target(e) &&
           !isProjectedTarget(e.target as Element, c.structurePreview)
         )
@@ -180,6 +351,7 @@ export function Editor(props: EditorProps) {
         }
       }}
       onContextMenu={(e) => {
+        if (c.startOverlay || c.removeDialogOpen) return;
         if (isProjectedTarget(e.target as Element, c.structurePreview)) {
           // Keep the native selection/copy menu. A projected fragment grants no manuscript access.
           setMenu(undefined);
@@ -192,7 +364,7 @@ export function Editor(props: EditorProps) {
         }
       }}
       onKeyDownCapture={(e) => {
-        if (composing(e.nativeEvent)) return;
+        if (composing(e.nativeEvent) || c.startOverlay || c.removeDialogOpen) return;
         const focus = e.target as HTMLElement;
         // Undo from a visible adoption receipt restores the reviewed group with its draft.
         if (
@@ -248,8 +420,9 @@ export function Editor(props: EditorProps) {
         addReview={quotes.addReview}
       >
         <CompactToolbar editor={c} onFocusDock={focusDock} />
-        <OriginalNumberingNotice editor={c} />
+        {!c.startOverlay && <OriginalNumberingNotice editor={c} />}
         {menu &&
+          !c.startOverlay &&
           sameParagraph &&
           c.snapshot?.path === menu.path &&
           c.snapshot.id === menu.documentId &&
@@ -267,7 +440,7 @@ export function Editor(props: EditorProps) {
               close={() => setMenu(undefined)}
             />
           )}
-        {c.recovery && (
+        {c.recovery && !c.startOverlay && (
           <div className="mw-recovery" role="status">
             <strong>{c.t('recoverDraft')}</strong>
             <p>{c.t('recoverDraftHint')}</p>
@@ -278,62 +451,152 @@ export function Editor(props: EditorProps) {
           </div>
         )}
         <ImportFilePicker editor={c} />
-        {c.creating && (
-          <form
-            className="mw-drawer mw-create"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void c.perform(c.createDocument);
-            }}
+        {!isStartPage && createForm}
+        {isStartPage && (
+          <div
+            className="mw-start-view"
+            data-drop-active={dragOver || undefined}
+            data-testid="start-view"
           >
-            <div className="mw-drawer-heading">
-              <strong>
-                {c.t(
-                  c.startAction === 'structure'
-                    ? 'startStructure'
-                    : c.startAction === 'paste'
-                      ? 'pasteTree'
-                      : c.startAction === 'manual'
-                        ? 'manualChapter'
-                        : 'new',
-                )}
-              </strong>
-              <button
-                type="button"
-                disabled={c.busy}
-                aria-label={c.t('close')}
-                onClick={() => c.setCreating(false)}
-              >
-                <Icon name="close" />
-              </button>
+            {c.startOverlay && c.snapshot && (
+              <div className="mw-start-return" data-testid="start-return-bar">
+                <button type="button" className="mw-return-btn" onClick={c.exitStartOverlay}>
+                  <Icon name="left" />
+                  <span>{c.t('returnToManuscript').replace('{title}', c.snapshot.root.title)}</span>
+                </button>
+                <span className="mw-return-note">{c.t('returnToManuscriptHint')}</span>
+              </div>
+            )}
+            {dragOver && (
+              <div className="mw-start-dropzone" role="status" data-testid="start-dropzone">
+                <div className="mw-start-dropzone-inner">
+                  <span className="mw-start-dropzone-icon">
+                    <Icon name="import" />
+                  </span>
+                  <strong>{c.t('startDropActiveTitle')}</strong>
+                  <span>{c.t('startDropActiveHint')}</span>
+                </div>
+              </div>
+            )}
+            <div className="mw-empty">
+              {c.creating ? (
+                createForm
+              ) : (
+                <>
+                  <span className="mw-empty-icon">
+                    <Icon name="note" />
+                  </span>
+                  <h2>{c.t(c.startOverlay ? 'newManuscriptTitle' : 'empty')}</h2>
+                  <p className="mw-empty-guide">{c.t('emptyGuide')}</p>
+                  <small className="mw-start-drop-hint">{c.t('startDropHint')}</small>
+                  <div className="mw-empty-actions">
+                    <ActionButton
+                      editor={c}
+                      label="startStructure"
+                      className="mw-primary"
+                      icon={
+                        <>
+                          <Icon name="ai" />
+                          <span>{c.t('startStructure')}</span>
+                        </>
+                      }
+                      disabled={c.locked}
+                      action={() => c.startFromEmpty('structure')}
+                    />
+                    <div className="mw-empty-secondary">
+                      <ActionButton
+                        editor={c}
+                        label="manualChapter"
+                        icon={
+                          <>
+                            <Icon name="edit" />
+                            <span>{c.t('manualChapter')}</span>
+                          </>
+                        }
+                        disabled={c.locked || !!c.recovery}
+                        action={() => c.startFromEmpty('manual')}
+                      />
+                      <ActionButton
+                        editor={c}
+                        label="pasteTree"
+                        icon={
+                          <>
+                            <Icon name="paste" />
+                            <span>{c.t('pasteTree')}</span>
+                          </>
+                        }
+                        disabled={c.locked || !!c.recovery}
+                        action={() => c.startFromEmpty('paste')}
+                      />
+                      <ActionButton
+                        editor={c}
+                        label="importDraft"
+                        icon={
+                          <>
+                            <Icon name="import" />
+                            <span>{c.t('importDraft')}</span>
+                          </>
+                        }
+                        disabled={c.locked}
+                        action={() => c.inputFile.current?.click()}
+                      />
+                    </div>
+                  </div>
+                  {recentFiles.length > 0 && (
+                    <div className="mw-recent-block" data-testid="recent-docs-list">
+                      <div className="mw-recent-head">
+                        <span>{c.t('workspaceManuscripts')}</span>
+                        {c.files.length > 3 && (
+                          <button
+                            type="button"
+                            className="mw-recent-all-btn"
+                            onClick={openTopFileMenu}
+                          >
+                            {c.t('viewAllManuscripts').replace('{n}', String(c.files.length))}
+                            <Icon name="down" />
+                          </button>
+                        )}
+                      </div>
+                      <div className="mw-recent-list">
+                        {recentFiles.map((file) => (
+                          <button
+                            key={file.path}
+                            type="button"
+                            className="mw-recent-row"
+                            disabled={c.locked || c.busy}
+                            onClick={() => void c.perform(() => c.selectDocument(file.path))}
+                          >
+                            <span className="mw-recent-row-icon">
+                              <MindwriteIcon />
+                            </span>
+                            <span className="mw-recent-row-main">
+                              <span className="mw-recent-row-title">{file.title}</span>
+                              <span className="mw-recent-row-meta">
+                                {file.sourceFile
+                                  ? `${file.path} · ${c.t('originalFileMeta').replace('{name}', file.sourceFile)}`
+                                  : file.path}
+                              </span>
+                            </span>
+                            {!!file.pending && (
+                              <span className="mw-recent-row-pending">
+                                {c.t('pendingCountShort').replace('{n}', String(file.pending))}
+                              </span>
+                            )}
+                            <span className="mw-recent-row-arrow">
+                              <Icon name="right" />
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
-            <div className="mw-drawer-content">
-              {c.startAction === 'paste' && <p id={pasteNameHintId}>{c.t('pasteNameHint')}</p>}
-              <label>
-                {c.t('newTitle')}
-                <input
-                  autoFocus
-                  required
-                  aria-describedby={c.startAction === 'paste' ? pasteNameHintId : undefined}
-                  value={c.newTitle}
-                  onChange={(e) => c.setNewTitle(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape' && !composing(e.nativeEvent) && !c.busy) {
-                      e.stopPropagation();
-                      c.setCreating(false);
-                    }
-                  }}
-                />
-              </label>
-            </div>
-            <div className="mw-drawer-footer">
-              <button className="mw-primary" type="submit" disabled={c.busy}>
-                {c.t(c.startAction === 'paste' ? 'nextStep' : 'create')}
-              </button>
-            </div>
-          </form>
+          </div>
         )}
-        {(c.snapshot || c.loaded) &&
+        {c.snapshot &&
+          !c.startOverlay &&
           !c.creating &&
           !hasWorkspace &&
           !(c.view === 'preview' && c.aiReviewCount) && (
@@ -341,12 +604,8 @@ export function Editor(props: EditorProps) {
               <span className="mw-empty-icon">
                 <Icon name="note" />
               </span>
-              <div className="mw-empty-root mw-block" data-node-id={c.snapshot?.root.id}>
-                <h2
-                  className="mw-node-title"
-                  tabIndex={c.snapshot ? 0 : undefined}
-                  {...(c.snapshot && c.focusProps(c.snapshot.root.id))}
-                >
+              <div className="mw-empty-root mw-block" data-node-id={c.snapshot.root.id}>
+                <h2 className="mw-node-title" tabIndex={0} {...c.focusProps(c.snapshot.root.id)}>
                   {c.t('emptyGuide')}
                 </h2>
               </div>
@@ -388,7 +647,7 @@ export function Editor(props: EditorProps) {
               )}
             </div>
           )}
-        {c.snapshot && (
+        {c.snapshot && !c.startOverlay && (
           <>
             <Diagnostics key={c.snapshot.path} editor={c} />
             <NavigationBar editor={c} />
@@ -425,6 +684,7 @@ export function Editor(props: EditorProps) {
             {c.view === 'map' && <NodeDetails editor={c} />}
           </>
         )}
+        <RemoveManuscriptDialog editor={c} />
         <SessionChat
           key={JSON.stringify([props.sessionId, documentKey(c.snapshot)])}
           editor={c}
@@ -432,7 +692,9 @@ export function Editor(props: EditorProps) {
           onReturn={revealSession}
           cover={cover}
         />
-        {c.snapshot && <WritingDock editor={c} covered={!!cover} quotes={quotes} host={props} />}
+        {c.snapshot && !c.startOverlay && (
+          <WritingDock editor={c} covered={!!cover} quotes={quotes} host={props} />
+        )}
       </ReviewProvider>
       <Settings editor={c} />
       {!c.loaded && !c.snapshot && (

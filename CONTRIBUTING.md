@@ -24,12 +24,12 @@ When updating docx, rebuild its tagged source with its lockfile. Compare the ESM
 
 ## 隔离试装 / Test the package locally
 
-在 POSIX shell 中新建独立的 DSH Web 配置，再试装 0.8.12 安装包。In a POSIX shell, initialize a fresh Web profile and install the archive.
+在 POSIX shell 中新建独立的 DSH Web 配置，再试装 0.8.13 安装包。In a POSIX shell, initialize a fresh Web profile and install the archive.
 
 ```sh
 export DSH_HOME="$(mktemp -d)"
 npm exec -- dsh --profile web --dump-config
-npm exec -- dsh plugin --profile web add "$PWD/dsh-mindwrite-0.8.12.tgz"
+npm exec -- dsh plugin --profile web add "$PWD/dsh-mindwrite-0.8.13.tgz"
 npm exec -- dsh --profile web --dump-config
 npm exec -- dsh web --no-open
 ```

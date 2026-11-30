@@ -89,6 +89,29 @@ const scopeColors = {
   'mw-scroll-fade': role(
     'linear-gradient(to right, black calc(100% - var(--mw-space-large)), transparent)',
   ),
+  'mw-danger-btn': role('#C8332B', '#D93B35'),
+  'mw-danger-btn-hover': role('#B22A22', '#C5302A'),
+  'mw-danger-btn-fg': role('#FFFFFF'),
+  'mw-dropzone-bg': role(
+    'color-mix(in srgb, var(--mw-brand) 7%, var(--mw-canvas))',
+    'color-mix(in srgb, var(--mw-brand) 14%, var(--mw-canvas))',
+  ),
+  'mw-dropzone-card': role(
+    'color-mix(in srgb, var(--mw-card) 94%, var(--mw-sel-bg))',
+    'color-mix(in srgb, var(--mw-card) 92%, var(--mw-sel-bg))',
+  ),
+  'mw-safe-bg': role(
+    'color-mix(in srgb, var(--mw-brand) 8%, var(--mw-surface))',
+    'color-mix(in srgb, var(--mw-brand) 16%, var(--mw-surface))',
+  ),
+  'mw-safe-border': role(
+    'color-mix(in srgb, var(--mw-brand) 28%, transparent)',
+    'color-mix(in srgb, var(--mw-brand) 38%, transparent)',
+  ),
+  'mw-pending-border': role(
+    'color-mix(in srgb, var(--status-pending-bar) 35%, transparent)',
+    'color-mix(in srgb, var(--status-pending-bar) 45%, transparent)',
+  ),
 };
 const softColors = {
   ...scopeColors,

@@ -136,6 +136,10 @@ type Feedback =
   | { type: 'renumbered'; token: string }
   | { type: 'moved'; title: string; token: string }
   | ({ type: 'deleted'; token: string } & Pick<DeletionReceipt, 'nodeCount' | 'pendingCount'>)
+  | { type: 'closed'; path: string; title: string }
+  | { type: 'removed'; trashPath: string }
+  | { type: 'removed-elsewhere'; title: string }
+  | { type: 'bulk-review'; message: string; tone?: 'warn' | 'success'; canUndo?: boolean }
   | { type: 'status'; message: string; icon?: 'lock' | 'warning' | 'copy' | 'import' }
   | { type: 'paste' | 'review' };
 type PasteResult =
@@ -156,6 +160,7 @@ export function useEditor({
   useTabInfo,
   readComposer,
   fileSwitch,
+  writingBridge,
   request,
   initialLanguage,
   languageSource,
@@ -367,6 +372,10 @@ export function useEditor({
   }
   const [busy, setBusy] = useState(false);
   const [instructionDraft, setInstructionDraft] = useState({ key: '', text: '' });
+  const [startOverlay, setStartOverlay] = useState(false);
+  const [removeDialogOpen, setRemoveDialogOpen] = useState(false);
+  const removeOrigin = useRef<HTMLElement | null>(null);
+  const [pendingImportFile, setPendingImportFile] = useState<File>();
   const [creating, setCreating] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [preferences, setPreferences] = useState(defaultPreferences);
@@ -1186,6 +1195,8 @@ export function useEditor({
       setDiagnostics(null);
       setExpansion(s.expansionDefault ?? 'one');
       setOutlineEditing(undefined);
+      setStartOverlay(false);
+      setRemoveDialogOpen(false);
     }
     if (!same || old?.token !== s.token) {
       // Undo/redo moves the cursor while the last recorded adoption keeps its ID.
@@ -1207,6 +1218,67 @@ export function useEditor({
     setSnapshot(s);
     pathRef.current = s.path;
   }
+  function resetToUnbound(nextFiles?: State['files']) {
+    openedDocument.current++;
+    writeError('');
+    setErrorDetails('');
+    setIntegrityAlert(null);
+    documentEpoch.current++;
+    stateEpoch.current++;
+    priorBatches.current = new Set();
+    stagedReview.current = undefined;
+    wasLocked.current = false;
+    stopDeselect();
+    navigation.setSelection([]);
+    setEditing(undefined);
+    suspendedEdit.current = null;
+    pendingCaretRestore.current = null;
+    adding.current = undefined;
+    setNewHeading(undefined);
+    setInlineEdit(undefined);
+    setPasteText('');
+    setPastePreview(null);
+    setPasteFeedback(undefined);
+    setActiveScope({ ids: [], mode: '' });
+    setRecentAdoption([]);
+    anchor.current = undefined;
+    treeFocus.current = undefined;
+    draft.current = null;
+    setConflicts([]);
+    conflictSnapshot.current = undefined;
+    setRecovery(null);
+    knownProgress.current = undefined;
+    setProgress(undefined);
+    setPreviewSection('');
+    knownDrafts.current = undefined;
+    setReviewRequest(undefined);
+    setReviewDrafts([]);
+    setRevising([]);
+    knownSuggestions.current = undefined;
+    setSuggestions([]);
+    setReviewSummary(undefined);
+    setPaperMode('markup');
+    setQueueNotice(null);
+    setExportSource(undefined);
+    setSourcePrompt(undefined);
+    setExportLocation(undefined);
+    setExportReceipt(undefined);
+    setExportReview(null);
+    setDrawer(null);
+    setMenu(false);
+    setSearchOpen(false);
+    setDiagnostics(null);
+    setOutlineEditing(undefined);
+    setStartOverlay(false);
+    setCreating(false);
+    setNewTitle('');
+    setRemoveDialogOpen(false);
+    setLocked(false);
+    snapRef.current = null;
+    setSnapshot(null);
+    pathRef.current = undefined;
+    if (nextFiles !== undefined) setFiles(nextFiles);
+  }
   useEffect(() => {
     let alive = true;
     let timer: ReturnType<typeof setTimeout>;
@@ -1226,6 +1298,24 @@ export function useEditor({
           epoch === stateEpoch.current &&
           requestedPath === pathRef.current
         ) {
+          if (result.snapshot === null && (result.removedPath || snapRef.current)) {
+            const fallbackTitle =
+              result.removedTitle ||
+              snapRef.current?.root.title ||
+              (result.removedPath ?? '').replace(/(?:\.(?:导图|mindmap|mindwrite|json))+$/iu, '');
+            const wasRemovedElsewhere = !!result.removedPath;
+            resetToUnbound(result.files);
+            if (wasRemovedElsewhere) {
+              writingBridge?.dismiss(sessionId);
+              writingBridge?.updateSession(sessionId, result);
+              showFeedback({ type: 'removed-elsewhere', title: fallbackTitle });
+            }
+            pollHealthRef.current = healthy;
+            setPollHealth(healthy);
+            setLoaded(true);
+            if (alive) timer = setTimeout(poll, retryDelay(pollHealthRef.current));
+            return;
+          }
           if (
             result.snapshot &&
             documentKey(result.snapshot) === documentKey(snapRef.current) &&
@@ -1238,7 +1328,10 @@ export function useEditor({
             old.length === result.files.length &&
             old.every(
               (file, i) =>
-                file.path === result.files[i].path && file.title === result.files[i].title,
+                file.path === result.files[i].path &&
+                file.title === result.files[i].title &&
+                file.pending === result.files[i].pending &&
+                file.sourceFile === result.files[i].sourceFile,
             )
               ? old
               : result.files,
@@ -1351,6 +1444,23 @@ export function useEditor({
       await work();
     } catch (e) {
       const failure = e as { message?: string; code?: string; details?: object };
+      if (failure.code === 'NOT_FOUND' && snapRef.current) {
+        const oldPath = snapRef.current.path;
+        const oldTitle = snapRef.current.root.title;
+        const latest = await call<State>('state', { path: undefined }).catch(() => undefined);
+        const nextFiles = latest?.files ?? files.filter((f) => f.path !== oldPath);
+        resetToUnbound(nextFiles);
+        writingBridge?.dismiss(sessionId);
+        writingBridge?.updateSession(sessionId, {
+          files: nextFiles,
+          snapshot: null,
+          locked: false,
+          removedPath: oldPath,
+          removedTitle: oldTitle,
+        });
+        showFeedback({ type: 'removed-elsewhere', title: oldTitle });
+        return;
+      }
       const safe =
         failure.code ||
         (/[\u4e00-\u9fff]/.test(failure.message ?? '') &&
@@ -1958,6 +2068,8 @@ export function useEditor({
       locked ||
       drawer ||
       creating ||
+      startOverlay ||
+      removeDialogOpen ||
       diagnostics ||
       searchOpen ||
       view === 'preview'
@@ -2043,7 +2155,38 @@ export function useEditor({
   }
   function keydown(e: React.KeyboardEvent) {
     if (composing(e.nativeEvent) || composingNodes.current.size) return;
+    if (removeDialogOpen) return;
     const target = e.target as HTMLElement;
+    if (startOverlay || creating) {
+      if (e.key === '?' && !target.closest('input,textarea,select,[contenteditable=true]')) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (drawer === 'help') closeHelp();
+        else openHelp(target);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (menu) {
+          setMenu(false);
+          return;
+        }
+        if (drawer) {
+          openDrawer(null);
+          return;
+        }
+        if (creating) {
+          setCreating(false);
+          return;
+        }
+        if (startOverlay) {
+          setStartOverlay(false);
+          return;
+        }
+      }
+      return;
+    }
     const historyKey =
       (e.ctrlKey || e.metaKey) &&
       /^[zy]$/i.test(e.key) &&
@@ -2445,18 +2588,26 @@ export function useEditor({
         const { handled, skipped } = result.decision;
         const total = skipped.conflict + skipped.hand + skipped.revising;
         const count = (key: CopyKey, n: number) => t(key).replace('{n}', String(n));
-        setNotice(
-          [
-            count(adopt ? 'bulkAccepted' : 'bulkDiscarded', handled),
-            count('bulkSkipped', total),
-            skipped.conflict && count('skipConflict', skipped.conflict),
-            skipped.hand && count('skipHand', skipped.hand),
-            skipped.revising && count('skipRevising', skipped.revising),
-          ]
-            .filter(Boolean)
-            .join(' · '),
-          total ? 'warning' : undefined,
-        );
+        const message = [
+          count(adopt ? 'bulkAccepted' : 'bulkDiscarded', handled),
+          total > 0 && count('bulkSkipped', total),
+          skipped.conflict && count('skipConflict', skipped.conflict),
+          skipped.hand && count('skipHand', skipped.hand),
+          skipped.revising && count('skipRevising', skipped.revising),
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        const canUndo =
+          adopt &&
+          handled > 0 &&
+          result.snapshot.token !== s.token &&
+          !!result.snapshot.undoAdoptionId;
+        showFeedback({
+          type: 'bulk-review',
+          message,
+          tone: total ? 'warn' : 'success',
+          canUndo,
+        });
       }
     });
   }
@@ -2666,6 +2817,7 @@ export function useEditor({
     showFeedback({ type: 'paste' });
   }
   function paste(event: React.ClipboardEvent) {
+    if (startOverlay || creating || removeDialogOpen || !snapshot) return;
     const target = event.target as HTMLElement;
     if (
       isProjectedTarget(target, structurePreview) ||
@@ -2796,7 +2948,17 @@ export function useEditor({
       if (switching.current === transition) switching.current = undefined;
     }
     if (!isCurrentGeneration(generation)) return;
-    if (next) accept(next, false, true);
+    if (next) {
+      accept(next, false, true);
+      writingBridge?.updateSession(sessionId, {
+        files: files.some((f) => f.path === next.path)
+          ? files
+          : [{ path: next.path, title: next.root.title }, ...files],
+        snapshot: next,
+        locked: false,
+      });
+      writingBridge?.showDock(sessionId);
+    }
     // The follow-up switch needs the same operation queue to flush the newly opened file.
     if (transition.pendingSidebar && !isOpenDocument(transition.pendingSidebar)) {
       const acceptedGeneration = documentEpoch.current;
@@ -2923,9 +3085,30 @@ export function useEditor({
     }
   }
   async function startFromEmpty(action: typeof startAction) {
-    if (locked || busy || starting.current || creating || recoveryRef.current) return;
+    if (locked || busy || starting.current || recoveryRef.current) return;
     setMenu(false);
-    if (!snapshot || action === 'new') {
+    if (action === 'new') {
+      if (!snapRef.current) {
+        setStartOverlay(false);
+        setCreating(false);
+        setNewTitle('');
+        return;
+      }
+      commitSuspendedTitleEdit();
+      await flush();
+      if (!snapRef.current || locked) return;
+      openDrawer(null);
+      setDiagnostics(null);
+      setSearchOpen(false);
+      setRemoveDialogOpen(false);
+      setCreating(false);
+      setNewTitle('');
+      setStartAction('new');
+      setStartOverlay(true);
+      return;
+    }
+    if (creating) return;
+    if (!snapshot || startOverlay) {
       setNewTitle('');
       setStartAction(action);
       setCreating(true);
@@ -2937,6 +3120,98 @@ export function useEditor({
     } finally {
       starting.current = false;
     }
+  }
+  function exitStartOverlay() {
+    setCreating(false);
+    setNewTitle('');
+    setStartOverlay(false);
+  }
+  async function closeDocument() {
+    if (!snapRef.current || locked || switching.current) return;
+    setMenu(false);
+    commitSuspendedTitleEdit();
+    const closing = snapRef.current;
+    const generation = ++documentEpoch.current;
+    const transition: DocumentSwitch = {};
+    switching.current = transition;
+    stateEpoch.current++;
+    try {
+      const result = await operations.current.run(async () => {
+        if (!isCurrentGeneration(generation)) return;
+        await flushNow();
+        if (!isCurrentGeneration(generation)) return;
+        return call<State>('close');
+      });
+      if (!result || !isCurrentGeneration(generation)) return;
+      const nextFiles = result.files ?? [];
+      resetToUnbound(nextFiles);
+      writingBridge?.dismiss(sessionId);
+      writingBridge?.updateSession(sessionId, {
+        files: nextFiles,
+        snapshot: null,
+        locked: false,
+      });
+      showFeedback({ type: 'closed', path: closing.path, title: closing.root.title });
+    } finally {
+      if (switching.current === transition) switching.current = undefined;
+    }
+  }
+  function openRemoveDialog(origin?: HTMLElement | null) {
+    if (!snapRef.current || locked) return;
+    commitSuspendedTitleEdit();
+    removeOrigin.current = origin ?? (document.activeElement as HTMLElement);
+    setMenu(false);
+    openDrawer(null);
+    setRemoveDialogOpen(true);
+  }
+  function closeRemoveDialog() {
+    setRemoveDialogOpen(false);
+    requestAnimationFrame(() => {
+      focusWithoutSelecting(
+        removeOrigin.current?.isConnected ? removeOrigin.current : editorElement.current,
+      );
+    });
+  }
+  async function removeDocument() {
+    const target = snapRef.current;
+    if (!target || locked || switching.current) return;
+    commitSuspendedTitleEdit();
+    const generation = ++documentEpoch.current;
+    const transition: DocumentSwitch = {};
+    switching.current = transition;
+    stateEpoch.current++;
+    try {
+      const result = await operations.current.run(async () => {
+        if (!isCurrentGeneration(generation)) return;
+        await flushNow();
+        const latest = snapRef.current;
+        if (!latest || !isCurrentGeneration(generation)) return;
+        return call<State & { trashPath: string }>('remove', {
+          path: latest.path,
+          revision: latest.revision,
+          token: latest.token,
+        });
+      });
+      if (!result || !isCurrentGeneration(generation)) return;
+      const nextFiles = result.files ?? [];
+      resetToUnbound(nextFiles);
+      writingBridge?.dismiss(sessionId);
+      writingBridge?.updateSession(sessionId, {
+        files: nextFiles,
+        snapshot: null,
+        locked: false,
+      });
+      showFeedback({ type: 'removed', trashPath: result.trashPath });
+    } finally {
+      if (switching.current === transition) switching.current = undefined;
+    }
+  }
+  function offerDroppedManuscript(accepted: File[], totalNonDirectory: number) {
+    if (!accepted.length || locked) return;
+    setCreating(false);
+    setNewTitle('');
+    setPendingImportFile(accepted[0]);
+    if (totalNonDirectory > 1) setNotice(t('dropSingleFileHint'), 'warning');
   }
   async function beginDocument(action: typeof startAction, s: Snapshot) {
     if (action === 'manual') await add(true, s.root);
@@ -3120,6 +3395,16 @@ export function useEditor({
     profile,
     pageStyle,
     startFromEmpty,
+    startOverlay,
+    exitStartOverlay,
+    closeDocument,
+    removeDialogOpen,
+    openRemoveDialog,
+    closeRemoveDialog,
+    removeDocument,
+    pendingImportFile,
+    setPendingImportFile,
+    offerDroppedManuscript,
     startAction,
     moveTo,
     moveDestinations,

@@ -8,8 +8,11 @@ interface ChoiceProps<T extends string> {
   ariaLabel?: string;
   title: string;
   value: T | '';
-  options: { value: T; label: string }[];
+  options: { value: T; label: string; badge?: string; disabled?: boolean }[];
   disabled?: boolean;
+  empty?: boolean;
+  header?: React.ReactNode;
+  footer?: (close: () => void) => React.ReactNode;
   onOpen?: () => void;
   onSelect: (value: T) => void;
 }
@@ -22,6 +25,9 @@ export function ChoiceMenu<T extends string>({
   value,
   options,
   disabled,
+  empty,
+  header,
+  footer,
   onOpen,
   onSelect,
 }: ChoiceProps<T>) {
@@ -57,12 +63,19 @@ export function ChoiceMenu<T extends string>({
       onBlur={(e) => {
         if (e.relatedTarget && !e.currentTarget.contains(e.relatedTarget)) setOpen(false);
       }}
+      onKeyDown={(e) => {
+        if (!open || composing(e.nativeEvent) || e.key !== 'Escape') return;
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+      }}
     >
       <button
         type="button"
         ref={trigger}
         className={`mw-${kind}-trigger`}
         data-value={value}
+        data-empty={empty || undefined}
         aria-label={ariaLabel}
         aria-haspopup="menu"
         aria-expanded={open}
@@ -71,7 +84,14 @@ export function ChoiceMenu<T extends string>({
         disabled={disabled}
         onClick={() => (open ? close() : show())}
         onKeyDown={(e) => {
-          if (composing(e.nativeEvent) || (e.key !== 'ArrowDown' && e.key !== 'ArrowUp')) return;
+          if (composing(e.nativeEvent)) return;
+          if (open && e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            close();
+            return;
+          }
+          if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
           e.preventDefault();
           e.stopPropagation();
           show();
@@ -94,33 +114,48 @@ export function ChoiceMenu<T extends string>({
               e.stopPropagation();
               close();
             } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-              const items = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('button')];
+              const items = [
+                ...e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'),
+              ];
+              if (!items.length) return;
               const at = items.indexOf(e.target as HTMLButtonElement);
               const step = e.key === 'ArrowDown' ? 1 : -1;
               e.preventDefault();
               e.stopPropagation();
-              items[(at + step + items.length) % items.length]?.focus();
+              const next =
+                at < 0
+                  ? step > 0
+                    ? 0
+                    : items.length - 1
+                  : (at + step + items.length) % items.length;
+              items[next]?.focus();
             }
           }}
         >
+          {header}
           {options.map((item, index) => (
             <button
               key={item.value}
               type="button"
               role="menuitemradio"
               tabIndex={-1}
-              autoFocus={item.value === value || (!value && index === 0)}
+              disabled={item.disabled}
+              autoFocus={!item.disabled && (item.value === value || (!value && index === 0))}
               aria-checked={item.value === value}
               data-value={item.value}
               onClick={() => {
                 close();
-                if (item.value !== value) onSelect(item.value);
+                onSelect(item.value);
               }}
             >
-              <span>{item.label}</span>
+              <span className="mw-menu-label" title={item.label}>
+                {item.label}
+              </span>
+              {item.badge && <span className="mw-menu-badge">{item.badge}</span>}
               {item.value === value && <Icon name="check" />}
             </button>
           ))}
+          {footer?.(close)}
         </div>
       )}
     </span>

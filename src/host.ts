@@ -107,7 +107,8 @@ export function apply(ctx: Context) {
           knownProgress: z.string().optional(),
         })
         .parse(payload);
-      const path = q.path ?? (await currentPath(sessionId));
+      const boundPath = await currentPath(sessionId);
+      const path = q.path ?? boundPath;
       const integrity = await store.verifyScope(sessionId);
       const available = await files.files(sessionId);
       if (!path) return { files: available, snapshot: null, locked: false };
@@ -120,7 +121,27 @@ export function apply(ctx: Context) {
           scope: scopeView(protectedScope),
           alert: integrity,
         };
-      const s = await store.read(key);
+      let s: Snapshot;
+      try {
+        s = await store.read(key);
+      } catch (error) {
+        if ((error as MindError).code === 'NOT_FOUND' && protectedScope?.key !== key) {
+          const removedTitle = files.removedTitleOf(key, path);
+          if (boundPath === path) {
+            await files.clearCurrent(sessionId, true);
+            quotes.forget(sessionId);
+          }
+          await files.invalidateFiles(sessionId);
+          return {
+            files: await files.files(sessionId),
+            snapshot: null,
+            locked: false,
+            removedPath: path,
+            removedTitle,
+          };
+        }
+        throw error;
+      }
       const [queue, drafts, snapshot] = await Promise.all([
         store.suggestionState(key, sessionId, s, q.knownSuggestions),
         store.draftState(key, sessionId, s, q.knownDrafts),
@@ -144,6 +165,25 @@ export function apply(ctx: Context) {
           active && q.path ? store.generationProgress(sessionId, key, q.knownProgress) : undefined,
         scope: active,
         alert: store.alerts.get(sessionId) ?? null,
+      };
+    }
+    if (endpoint === 'close') {
+      if (store.scopes.has(sessionId))
+        throw new MindError('LOCKED', 'AI 改写进行中，完成后方可关闭当前文稿。');
+      await files.clearCurrent(sessionId);
+      quotes.forget(sessionId);
+      await files.invalidateFiles(sessionId);
+      return { files: await files.files(sessionId), snapshot: null, locked: false };
+    }
+    if (endpoint === 'remove') {
+      const q = common.extend(versionFields).parse(payload);
+      const removed = await files.removeFile(sessionId, a.path, q, signal);
+      quotes.forget(sessionId);
+      return {
+        ...removed,
+        files: await files.files(sessionId),
+        snapshot: null,
+        locked: false,
       };
     }
     if (endpoint === 'create') {
@@ -395,6 +435,7 @@ export function apply(ctx: Context) {
         q.adopt,
         signal,
       );
+      await files.invalidateFiles(sessionId);
       return {
         snapshot: view(snapshot, path),
         decision,
@@ -425,6 +466,7 @@ export function apply(ctx: Context) {
         q.edit,
         q.entireBatch,
       );
+      await files.invalidateFiles(sessionId);
       return { snapshot: view(s, path), ...(await store.suggestionState(key, sessionId, s)) };
     }
     if (endpoint === 'original-renumber' || endpoint === 'original-convert') {
@@ -644,6 +686,8 @@ export function apply(ctx: Context) {
     'state',
     'create',
     'select',
+    'close',
+    'remove',
     'import',
     'workspace-file',
     'change',

@@ -107,8 +107,15 @@ export function CompactToolbar({
     document.addEventListener('pointerdown', close);
     return () => document.removeEventListener('pointerdown', close);
   }, [c.menu, c.drawer]);
-  const files = new Map(c.files.map((file) => [file.path, file.title]));
-  if (c.snapshot) files.set(c.snapshot.path, c.snapshot.root.title);
+  const files = new Map<string, { title: string; pending: number }>(
+    c.files.map((file) => [file.path, { title: file.title, pending: file.pending ?? 0 }]),
+  );
+  if (c.snapshot)
+    files.set(c.snapshot.path, {
+      title: c.snapshot.root.title,
+      pending: c.aiReviewCount,
+    });
+  const fileEntries = [...files];
   const hasContent = c.navigation.hasContent;
   const moreButton = useRef<HTMLButtonElement>(null);
   const mod = modifierKey();
@@ -117,24 +124,96 @@ export function CompactToolbar({
       <div className="mw-topbar-main">
         <ChoiceMenu
           kind="file"
-          menuLabel={c.t('file')}
-          title={c.snapshot?.root.title ?? c.t('file')}
+          menuLabel={c.snapshot ? c.t('file') : c.t('chooseManuscript')}
+          ariaLabel={c.t('file')}
+          title={c.snapshot?.root.title ?? c.t('chooseManuscript')}
           value={c.snapshot?.path ?? ''}
-          options={[
-            ...[...files].map(([value, label]) => ({ value, label })),
-            { value: ':new', label: c.t('new') },
-          ]}
-          disabled={c.locked}
+          empty={!c.snapshot}
+          options={fileEntries.map(([value, info]) => ({
+            value,
+            label: info.title,
+            disabled: c.locked,
+            badge:
+              info.pending > 0
+                ? c.t('pendingCountShort').replace('{n}', String(info.pending))
+                : undefined,
+          }))}
+          header={
+            <>
+              {c.locked && (
+                <div
+                  className="mw-menu-lock-banner"
+                  role="note"
+                  data-testid="file-menu-lock-banner"
+                >
+                  <Icon name="lock" />
+                  <span>{c.t('lockedSwitchHint')}</span>
+                </div>
+              )}
+              <div className="mw-menu-section-caption">
+                {fileEntries.length > 0
+                  ? c.t('workspaceManuscriptsCount').replace('{n}', String(fileEntries.length))
+                  : c.t('noWorkspaceManuscripts')}
+              </div>
+            </>
+          }
+          footer={(close) => (
+            <>
+              <div className="mw-menu-divider" role="separator" />
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked={false}
+                tabIndex={-1}
+                data-value=":new"
+                className="mw-file-action mw-file-action-new"
+                disabled={c.locked}
+                onClick={() => {
+                  close();
+                  void c.perform(() => c.startFromEmpty('new'));
+                }}
+              >
+                <Icon name="plus" />
+                <span className="mw-menu-label">{c.t('newManuscript')}</span>
+              </button>
+              {c.snapshot && (
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={false}
+                  tabIndex={-1}
+                  data-value=":close"
+                  className="mw-file-action mw-file-action-close"
+                  disabled={c.locked}
+                  onClick={() => {
+                    close();
+                    void c.perform(c.closeDocument);
+                  }}
+                >
+                  <Icon name="logout" />
+                  <span className="mw-menu-label">
+                    <span>{c.t('closeManuscript')}</span>
+                    <small className="mw-file-action-sub">
+                      {c.t(c.locked ? 'closeLockedHint' : 'closeManuscriptHint')}
+                    </small>
+                  </span>
+                </button>
+              )}
+            </>
+          )}
           onOpen={() => {
             c.setMenu(false);
             if (c.drawer === 'profile') c.openDrawer(null);
           }}
           onSelect={(path) => {
-            if (path === ':new') void c.startFromEmpty('new');
-            else void c.perform(() => c.selectDocument(path));
+            if (c.snapshot?.path === path) {
+              if (c.startOverlay) c.exitStartOverlay();
+              return;
+            }
+            void c.perform(() => c.selectDocument(path));
           }}
         />
-        {c.snapshot?.originalNumbering ? (
+        {c.snapshot && !c.startOverlay && c.snapshot.originalNumbering ? (
           <span className="mw-profile-switch">
             <Pill
               className="mw-profile-tag mw-original-tag"
@@ -160,7 +239,8 @@ export function CompactToolbar({
             </Pill>
           </span>
         ) : (
-          c.snapshot && (
+          c.snapshot &&
+          !c.startOverlay && (
             <span className="mw-profile-switch">
               <DocumentTypeMenu key={c.snapshot.path} editor={c} />
               <Pill
@@ -188,33 +268,42 @@ export function CompactToolbar({
           )
         )}
         {c.snapshot &&
+          !c.startOverlay &&
           c.drawer === 'profile' &&
           (c.snapshot.originalNumbering ? (
             <OriginalProfile editor={c} />
           ) : (
             <DocumentProfile editor={c} key={c.snapshot.path} />
           ))}
-        {(c.locked || c.aiReviewCount > 0) && (
-          <button type="button" className="mw-top-status" onClick={onFocusDock}>
-            {c.locked
-              ? [
-                  c.t('busyState'),
-                  c.progress &&
-                    c.progress.batch.entries.length +
-                      c.progress.unchanged.length +
-                      '/' +
-                      c.activeIds.length,
-                ]
-                  .filter(Boolean)
-                  .join(' ')
-              : c.t('pendingAi').replace('{n}', String(c.aiReviewCount))}
+        {c.snapshot && (c.locked || c.aiReviewCount > 0) && (
+          <button
+            type="button"
+            className="mw-top-status"
+            data-locked={c.locked || undefined}
+            onClick={onFocusDock}
+          >
+            {c.locked && <Icon name="lock" />}
+            <span>
+              {c.locked
+                ? [
+                    c.t('busyState'),
+                    c.progress &&
+                      c.progress.batch.entries.length +
+                        c.progress.unchanged.length +
+                        '/' +
+                        c.activeIds.length,
+                  ]
+                    .filter(Boolean)
+                    .join(' ')
+                : c.t('pendingAi').replace('{n}', String(c.aiReviewCount))}
+            </span>
           </button>
         )}
         <Button
           variant="ghost"
           size="sm"
           className="mw-ghost"
-          disabled={!hasContent || c.busy}
+          disabled={!hasContent || c.startOverlay || c.busy || c.locked}
           onClick={c.openExportFormats}
         >
           {c.t('export')}
@@ -245,12 +334,14 @@ export function CompactToolbar({
           {(['outline', 'map', 'preview'] as const).map((view) => (
             <button
               key={view}
-              aria-pressed={c.view === view}
+              aria-pressed={!!c.snapshot && !c.startOverlay && c.view === view}
               disabled={
-                !hasContent &&
-                !c.creatingParentId &&
-                !c.structurePreview &&
-                !(view === 'preview' && c.aiReviewCount)
+                !c.snapshot ||
+                c.startOverlay ||
+                (!hasContent &&
+                  !c.creatingParentId &&
+                  !c.structurePreview &&
+                  !(view === 'preview' && c.aiReviewCount))
               }
               onClick={() =>
                 void c.perform(async () => {
@@ -265,8 +356,8 @@ export function CompactToolbar({
             </button>
           ))}
         </nav>
-        <ChapterDirectory key={c.snapshot?.id} editor={c} />
-        {c.snapshot && <ChapterSelection key={c.snapshot?.path} editor={c} />}
+        {c.snapshot && !c.startOverlay && <ChapterDirectory key={c.snapshot.id} editor={c} />}
+        {c.snapshot && !c.startOverlay && <ChapterSelection key={c.snapshot?.path} editor={c} />}
         <Button
           variant="ghost"
           size="sm"
@@ -314,7 +405,7 @@ export function CompactToolbar({
             }
           }}
         >
-          {c.snapshot && (
+          {c.snapshot && !c.startOverlay && (
             <div role="group">
               <MenuAction
                 editor={c}
@@ -417,8 +508,9 @@ export function CompactToolbar({
               </details>
             </div>
           )}
-          {c.snapshot && (
-            <div role="group">
+          {c.snapshot && !c.startOverlay && (
+            <div role="group" aria-label={c.t('documentGroup')}>
+              <div className="mw-more-group-label">{c.t('documentGroup')}</div>
               <MenuAction editor={c} label="health" action={() => c.openDrawer('health')} />
               <MenuAction editor={c} label="revisionTable" action={c.reviewRevisions} />
               <MenuAction
@@ -427,6 +519,16 @@ export function CompactToolbar({
                 action={() => c.openDrawer('ai-history')}
               />
               <MenuAction editor={c} label="saveAs" action={c.saveAs} />
+              <button
+                type="button"
+                data-danger="true"
+                disabled={c.locked || c.busy}
+                onClick={() => c.openRemoveDialog(moreButton.current)}
+              >
+                <Icon name="trash" />
+                <span>{c.t('removeManuscript')}</span>
+                {c.locked && <span className="mw-disabled-tag">{c.t('lockedShort')}</span>}
+              </button>
             </div>
           )}
           <div role="group">
