@@ -18,24 +18,24 @@ Write long-form documents in **DeepSeek Harness (DSH)**: theses and papers, rese
 - **Runtime**: DSH Desktop bundles its own runtime; Web/CLI requires Node.js `>=24.9.0`. Word import/export dependencies are bundled.
 
 > [!IMPORTANT]
-> Mindwrite is distributed **only** through this repository's [GitHub Releases](https://github.com/not-average-joe/dsh-mindwrite/releases). **The npm package of the same name is not published by us.**
+> Mindwrite is distributed through **npm (`dsh-mindwrite`)** and this repository's [GitHub Releases](https://github.com/not-average-joe/dsh-mindwrite/releases).
 
-1. In DSH, open **Plugins → Add Plugin** and paste this `.tgz` URL into **Package name or URL**:
+1. In DSH, open **Plugins → Add Plugin** and enter `dsh-mindwrite` into **Package name or URL** (or run `dsh plugin --profile web add dsh-mindwrite` via CLI). You can also paste the prebuilt GitHub Release `.tgz` URL:
 
 ```text
-https://github.com/not-average-joe/dsh-mindwrite/releases/download/v0.8.13/dsh-mindwrite-0.8.13.tgz
+https://github.com/not-average-joe/dsh-mindwrite/releases/download/v0.8.14/dsh-mindwrite-0.8.14.tgz
 ```
 
 2. Click **Install**, enable the plugin, and **reload** when prompted.
 3. Open a session linked to a workspace folder, then launch **Mindwrite** from the **right sidebar**, session header toggle, empty-session entry, file-tree context menu, document preview bar, composer document bar, or `/mindwrite` command. Set session permission to **workspace writes** before saving or exporting.
 
-> Paste the URL ending in `.tgz`, not the repository URL. The repository contains source only, so DSH would attempt to build it on install and may fail.
+> When installing by URL, paste the link ending in `.tgz`, not the repository URL. The repository contains source only, so DSH would attempt to build it on install and may fail.
 
 <details>
 <summary>Offline install (if DSH cannot reach GitHub)</summary>
 
-1. Download [`dsh-mindwrite-0.8.13.tgz`](https://github.com/not-average-joe/dsh-mindwrite/releases/tag/v0.8.13) in your browser and **do not extract it**.
-2. In **Plugins → Add Plugin**, paste the **full absolute path** to the `.tgz` file (for example `D:\Downloads\dsh-mindwrite-0.8.13.tgz`) and remove any surrounding quotation marks.
+1. Download [`dsh-mindwrite-0.8.14.tgz`](https://github.com/not-average-joe/dsh-mindwrite/releases/tag/v0.8.14) in your browser and **do not extract it**.
+2. In **Plugins → Add Plugin**, paste the **full absolute path** to the `.tgz` file (for example `D:\Downloads\dsh-mindwrite-0.8.14.tgz`) and remove any surrounding quotation marks.
 3. Click **Install**, enable the plugin, and reload.
 
 </details>
@@ -47,7 +47,7 @@ https://github.com/not-average-joe/dsh-mindwrite/releases/download/v0.8.13/dsh-m
 - **Inline review in full text**: Edits appear directly in place in full text, with verification prompts when citations, numbers, or units change and **Final preview** for clean reading. Dedicated AI writing guidance supports papers and research reports. Accept, edit inline and accept, or discard item by item, click **Accept all (N)** across batches, or use `…` for chapter actions and discard-all—all with one-step undo after adoption—or continue revising a pending suggestion. Double-click any heading or paragraph in full text to edit it in place and press Enter to save. Exports contain only accepted text.
 - **Six document types, checks & export**: Supports thesis outlines, reports, plans, speeches/articles, notices, and policies across four numbering schemes. Preview numbering and layout before switching, check empty sections, numbering, and references, and export from five cards: Word (`.docx`), PDF (via host conversion matching the Word layout), Markdown, a three-column comparison table, or plain-text copy. Original-import Word drafts default to write-back save-as-new Word (clean or native tracked changes, listing any sections that fall back to plugin layout).
 
-See the [v0.8.13 release notes](https://github.com/not-average-joe/dsh-mindwrite/releases/tag/v0.8.13) and [CHANGELOG.md](https://github.com/not-average-joe/dsh-mindwrite/blob/main/CHANGELOG.md) for full details.
+See the [v0.8.14 release notes](https://github.com/not-average-joe/dsh-mindwrite/releases/tag/v0.8.14) and [CHANGELOG.md](https://github.com/not-average-joe/dsh-mindwrite/blob/main/CHANGELOG.md) for full details.
 
 Two interface styles—Typography First and Soft Cards—with light and dark themes:
 

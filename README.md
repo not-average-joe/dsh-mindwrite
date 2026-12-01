@@ -18,20 +18,20 @@
 - **运行环境**：DSH Desktop 自带运行环境，无需另装；Web/CLI 版需要 Node.js `>=24.9.0`。Word 导入和导出组件已随安装包提供。
 
 > [!IMPORTANT]
-> 本插件**只通过本仓库的 [GitHub Releases](https://github.com/not-average-joe/dsh-mindwrite/releases) 分发**，**npm 上同名的包不是我们发布的**，请勿从 npm 安装。
+> 本插件通过 **npm（包名 `dsh-mindwrite`）** 与本仓库的 [GitHub Releases](https://github.com/not-average-joe/dsh-mindwrite/releases) 分发。在 DSH「添加插件」里选中国大陆镜像源，直接输入 `dsh-mindwrite` 即可一键安装。
 
 ### 第一步：复制安装包地址并安装
 
 1. 打开 DSH，进入「**插件 → 添加插件**」。
-2. 在「**包名或地址**」输入框里，粘贴下面这行地址：
+2. 在「**包名或地址**」输入框里，直接输入包名 `dsh-mindwrite`（命令行也可用 `dsh plugin --profile web add dsh-mindwrite`）；也可粘贴下方 GitHub Release 预构建 `.tgz` 下载地址：
 
 ```text
-https://github.com/not-average-joe/dsh-mindwrite/releases/download/v0.8.13/dsh-mindwrite-0.8.13.tgz
+https://github.com/not-average-joe/dsh-mindwrite/releases/download/v0.8.14/dsh-mindwrite-0.8.14.tgz
 ```
 
 3. 点击「**安装**」，装好后点「**启用**」，再按提示「**重新加载**」。
 
-> 请粘贴以 `.tgz` 结尾的下载地址，不要粘贴 GitHub 仓库主页地址。仓库里只有源码，直接粘贴会导致 DSH 现场构建，容易失败。
+> 若走直链安装，请粘贴以 `.tgz` 结尾的下载地址，不要粘贴 GitHub 仓库主页地址。仓库里只有源码，直接粘贴会导致 DSH 现场构建，容易失败。
 
 ### 第二步：在会话里打开
 
@@ -39,8 +39,8 @@ https://github.com/not-average-joe/dsh-mindwrite/releases/download/v0.8.13/dsh-m
 
 ### 连不上 GitHub？用离线安装包
 
-1. 用浏览器打开 [v0.8.13 发布页](https://github.com/not-average-joe/dsh-mindwrite/releases/tag/v0.8.13)，下载 `dsh-mindwrite-0.8.13.tgz`。**不要解压这个压缩包。**
-2. 记下它的完整保存路径，例如 `D:\Downloads\dsh-mindwrite-0.8.13.tgz`。
+1. 用浏览器打开 [v0.8.14 发布页](https://github.com/not-average-joe/dsh-mindwrite/releases/tag/v0.8.14)，下载 `dsh-mindwrite-0.8.14.tgz`。**不要解压这个压缩包。**
+2. 记下它的完整保存路径，例如 `D:\Downloads\dsh-mindwrite-0.8.14.tgz`。
 3. 在 DSH「**插件 → 添加插件**」的「**包名或地址**」里粘贴这个完整路径。
    - 提示：Windows 右键「复制文件地址」会自动带上首尾双引号，**粘贴后请删掉前后的双引号**。
 4. 点击「**安装**」、启用并重新加载。
@@ -54,7 +54,7 @@ https://github.com/not-average-joe/dsh-mindwrite/releases/download/v0.8.13/dsh-m
 5. **在全文里审稿**：删改直接标在全文原位置，改动了引文、数字或单位时会提示核对；切到「成稿预览」可看采用后的读法。底部审阅栏可逐条采用、原位「修改后采用」或不要，也可直接点「全部采用（N）」跨批次全采，或在 `…` 中按章处理与全部放弃，采用后均可一步撤销；还要继续改时，点待审段落或「继续改」续改同一条建议。全文里也可双击标题或段落直接原位修改，回车保存。
 6. **检查并导出正式稿**：导出前可检查空缺正文、编号和悬空引用，有待审建议时会提醒。**导出只含已采用的正式正文**，导出面板提供五张卡片：Word、PDF、Markdown、三列修订对照表和复制纯文本。原稿导入后默认按原稿格式另存新 Word（支持净稿与原生修订稿，退回插件版式之处逐处列出）；PDF 通过宿主接口按 Word 版式导出。
 
-v0.8.13 的详细变化见 [发布说明](https://github.com/not-average-joe/dsh-mindwrite/releases/tag/v0.8.13) 与 [更新日志](https://github.com/not-average-joe/dsh-mindwrite/blob/main/CHANGELOG.md)。
+v0.8.14 的详细变化见 [发布说明](https://github.com/not-average-joe/dsh-mindwrite/releases/tag/v0.8.14) 与 [更新日志](https://github.com/not-average-joe/dsh-mindwrite/blob/main/CHANGELOG.md)。
 
 ## 界面预览
 
@@ -107,7 +107,7 @@ v0.8.13 的详细变化见 [发布说明](https://github.com/not-average-joe/dsh
 ## 常见问题
 
 **1. 粘贴地址后安装失败怎么办？**
-先确认粘贴的是以 `.tgz` 结尾的压缩包地址，而不是 GitHub 仓库主页地址。如果网络连不上 GitHub，请改用上文的「离线安装包」步骤；在 Windows 下粘贴本地路径时，记得去掉首尾双引号。
+可直接在「添加插件」选中国大陆镜像源输入 `dsh-mindwrite` 安装；若走直链安装，先确认粘贴的是以 `.tgz` 结尾的压缩包地址，而不是 GitHub 仓库主页地址。连不上 GitHub 时，请改用上文的「离线安装包」步骤；在 Windows 下粘贴本地路径时，记得去掉首尾双引号。
 
 **2. 装好后找不到入口，或者保存不了？**
 请确认当前会话已经绑定了工作区文件夹，然后在界面**右侧边栏**或顶栏开关打开「导图写作」。保存和导出前，需要将当前会话权限设为「工作区内修改」。
